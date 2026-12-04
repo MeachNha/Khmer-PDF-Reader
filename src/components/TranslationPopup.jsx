@@ -4,7 +4,7 @@ import { translate } from '../services/translationService'
 import { explain, explainWord } from '../services/aiService'
 import { speak, canSpeak } from '../services/speechService'
 
-export default function TranslationPopup({ sel, compact = false, onExpand, onSave, onQuote, onHighlight, onNote, onClose, onSettings }) {
+export default function TranslationPopup({ sel, compact = false, onExpand, onInteract, onSave, onQuote, onHighlight, onNote, onClose, onSettings }) {
   const [tab, setTab] = useState('translate'), [state, setState] = useState({ loading: true }), [ai, setAi] = useState({}), [wordDetails, setWordDetails] = useState({}), [note, setNote] = useState(''), [color, setColor] = useState('yellow'), [done, setDone] = useState('')
   const box = useRef(); const [pos, setPos] = useState({ top: -999, left: 0 })
   const isSingleWord = /^[A-Za-z]+(?:[-'’][A-Za-z]+)*$/.test(sel.text)
@@ -27,8 +27,8 @@ export default function TranslationPopup({ sel, compact = false, onExpand, onSav
   const detailsText = tab === 'word' ? wordDetails.text : ai.text
   const btn = 'flex items-center gap-1 px-3 py-2 rounded-full text-sm bg-indigo-50 text-indigo-700 active:bg-indigo-100 disabled:opacity-40'
   const copy = async text => { await navigator.clipboard?.writeText(text); flash('copy', 'Copied') }
-  if (compact) return <button ref={box} onMouseDown={e => e.stopPropagation()} onTouchStart={e => e.stopPropagation()} onClick={onExpand} className="fixed z-50 flex items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-xl active:bg-indigo-700" style={pos}><Languages size={17} />Translate</button>
-  return <div ref={box} onMouseDown={e => e.stopPropagation()} onTouchStart={e => e.stopPropagation()} className="fixed z-50 flex max-h-[70vh] w-[min(92vw,22rem)] flex-col rounded-2xl bg-white p-4 text-slate-800 shadow-2xl ring-1 ring-black/5" style={pos}>
+  if (compact) return <button ref={box} onMouseDown={e => { e.stopPropagation(); onInteract?.() }} onTouchStart={e => { e.stopPropagation(); onInteract?.() }} onClick={onExpand} className="fixed z-50 flex items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-sm font-medium text-white shadow-xl active:bg-indigo-700" style={pos}><Languages size={17} />Translate</button>
+  return <div ref={box} onMouseDown={e => { e.stopPropagation(); onInteract?.() }} onTouchStart={e => { e.stopPropagation(); onInteract?.() }} className="fixed z-50 flex max-h-[70vh] w-[min(92vw,22rem)] flex-col rounded-2xl bg-white p-4 text-slate-800 shadow-2xl ring-1 ring-black/5" style={pos}>
     <button onClick={onClose} className="absolute right-2 top-2 p-1 text-slate-400"><X size={18} /></button>
     <div className="pr-6 text-xs uppercase tracking-wide text-slate-400">English</div><div className="mb-2 font-medium">{sel.text}</div>
     <div className="mb-3 flex border-b text-sm"><button className={`px-3 py-2 ${tab === 'translate' ? 'border-b-2 border-indigo-600 text-indigo-700' : ''}`} onClick={() => setTab('translate')}>Translate</button><button className={`px-3 py-2 ${tab === 'explain' ? 'border-b-2 border-indigo-600 text-indigo-700' : ''}`} onClick={() => ai.text ? setTab('explain') : runExplain()} >Explain</button><button className={`px-3 py-2 ${tab === 'word' ? 'border-b-2 border-indigo-600 text-indigo-700' : ''}`} disabled={!isSingleWord || wordDetails.loading} title={isSingleWord ? 'Look up this word' : 'Select one English word'} onClick={runWordDetails}>Word</button></div>
