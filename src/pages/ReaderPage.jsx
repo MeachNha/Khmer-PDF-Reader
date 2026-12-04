@@ -15,8 +15,10 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
   const [page, setPage] = useState(1), [zoom, setZoom] = useState(1), [single, setSingle] = useState(false)
   const [popupOpen, setPopupOpen] = useState(false)
   const [theme, setTheme] = useState(getSettings().theme), [sel, setSel] = useState(), [width, setWidth] = useState(360)
+  const selectionRef = useRef(sel)
+  selectionRef.current = sel
   const [scanned, setScanned] = useState(false), [msg, setMsg] = useState(''), [err, setErr] = useState(''), [annotations, setAnnotations] = useState([]), [showNotes, setShowNotes] = useState(false)
-  const scroller = useRef(), timer = useRef(), pinch = useRef(), pinchFrame = useRef(), pendingPinch = useRef(), zoomAnchor = useRef(), zoomRef = useRef(zoom), selectionGuard = useRef(0)
+  const scroller = useRef(), timer = useRef(), pinch = useRef(), pinchFrame = useRef(), pendingPinch = useRef(), zoomAnchor = useRef(), zoomRef = useRef(zoom), popupInteraction = useRef(0)
   zoomRef.current = zoom
 
   useEffect(() => {
@@ -142,29 +144,26 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
   const check = useCallback(() => {
     clearTimeout(timer.current)
     timer.current = setTimeout(() => {
+      if (Date.now() < popupInteraction.current) return
       const s = getSelection(); const text = s?.toString().trim().replace(/\s+/g, ' ')
-      if (!text || text.length > 400 || !s.rangeCount) {
-        if (Date.now() < selectionGuard.current) return
-        setSel(null)
-        setPopupOpen(false)
-        return
-      }
+      if (!text || !s.rangeCount) return
       const node = s.anchorNode?.parentElement?.closest('[data-page]')
-      if (!node) {
-        if (Date.now() < selectionGuard.current) return
-        setSel(null)
-        setPopupOpen(false)
-        return
-      }
+      if (!node) return
       const anchor = s.anchorNode?.parentElement
       const layer = anchor?.closest('.textLayer')
       const spans = [...(layer?.querySelectorAll('span') || [])]
       const lineTop = anchor?.getBoundingClientRect().top
       const nearby = spans.filter(el => Math.abs(el.getBoundingClientRect().top - lineTop) < 90).map(el => el.textContent)
       const context = (nearby.join(' ') || node.innerText || text).replace(/\s+/g, ' ').slice(0, 500)
-      const range = s.getRangeAt(0), pageRect = node.getBoundingClientRect()
+      const range = s.getRangeAt(0), pageRect = node.getBoundingClientRect(), selectedRect = range.getBoundingClientRect()
       const rects = [...range.getClientRects()].map(r => ({ x: Math.max(0, (r.left - pageRect.left) / pageRect.width), y: Math.max(0, (r.top - pageRect.top) / pageRect.height), w: Math.min(1, r.width / pageRect.width), h: Math.min(1, r.height / pageRect.height) }))
-      setSel({ text, context, rect: range.getBoundingClientRect(), rects, page: +node.dataset.page })
+      const next = { text, context, rect: selectedRect, rects, page: +node.dataset.page }
+      const previous = selectionRef.current
+      if (previous?.text === next.text && previous.page === next.page &&
+        previous.rect.left === selectedRect.left && previous.rect.top === selectedRect.top &&
+        previous.rect.width === selectedRect.width && previous.rect.height === selectedRect.height) return
+      selectionRef.current = next
+      setSel(next)
       setPopupOpen(false)
     }, 450)
   }, [])
@@ -236,7 +235,7 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
       {pdf && <div className="h-1 bg-black/10"><div className="h-full bg-indigo-500" style={{ width: `${(page / pdf.numPages) * 100}%` }} /></div>}
       {msg && <div className="fixed bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-slate-900 px-4 py-2 text-sm text-white">{msg}</div>}
       {showNotes && <div className="fixed right-3 top-14 z-40 max-h-[70vh] w-[min(92vw,24rem)] overflow-y-auto rounded-2xl bg-white p-4 text-slate-800 shadow-xl"><div className="mb-3 flex items-center justify-between font-semibold">Notes & highlights <button onClick={() => setShowNotes(false)} className="px-2 text-xl">×</button></div>{!annotations.length && <p className="text-sm text-slate-500">Select text, then save a note or highlight.</p>}{annotations.map(a => <div key={a.id} className="mb-2 rounded-xl bg-slate-50 p-3"><div className="text-xs text-slate-400">{a.kind === 'highlight' ? `${a.color} highlight` : 'Note'} · page {a.page}</div><div className="text-sm font-medium">{a.text}</div>{a.note && <div className="mt-1 whitespace-pre-wrap text-sm text-slate-600">{a.note}</div>}<button className="mt-1 text-xs text-red-600" onClick={() => deleteAnnotation(a)}><Trash2 size={13} className="mr-1 inline" />Delete</button></div>)}</div>}
-      {sel && <TranslationPopup sel={sel} compact={!popupOpen} onExpand={() => setPopupOpen(true)} onInteract={() => { selectionGuard.current = Date.now() + 1200 }} onSave={saveWord} onQuote={saveQuote} onHighlight={(color, note) => saveAnnotation('highlight', note, color)} onNote={note => saveAnnotation('note', note)} onSettings={onSettings} onClose={() => { setSel(null); setPopupOpen(false); getSelection()?.removeAllRanges() }} />}
+      {sel && <TranslationPopup sel={sel} compact={!popupOpen} onExpand={() => setPopupOpen(true)} onInteract={() => { popupInteraction.current = Date.now() + 1200 }} onSave={saveWord} onQuote={saveQuote} onHighlight={(color, note) => saveAnnotation('highlight', note, color)} onNote={note => saveAnnotation('note', note)} onSettings={onSettings} onClose={() => { selectionRef.current = null; setSel(null); setPopupOpen(false); getSelection()?.removeAllRanges() }} />}
     </div>
   )
 }
