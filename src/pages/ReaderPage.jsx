@@ -16,7 +16,8 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
   const [popupOpen, setPopupOpen] = useState(false)
   const [theme, setTheme] = useState(getSettings().theme), [sel, setSel] = useState(), [width, setWidth] = useState(360)
   const [scanned, setScanned] = useState(false), [msg, setMsg] = useState(''), [err, setErr] = useState(''), [annotations, setAnnotations] = useState([]), [showNotes, setShowNotes] = useState(false)
-  const scroller = useRef(), timer = useRef(), pinch = useRef(), zoomAnchor = useRef(), lastPinchUpdate = useRef(0)
+  const scroller = useRef(), timer = useRef(), pinch = useRef(), pinchFrame = useRef(), pendingPinch = useRef(), zoomAnchor = useRef(), zoomRef = useRef(zoom)
+  zoomRef.current = zoom
 
   useEffect(() => {
     (async () => {
@@ -70,36 +71,50 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
     if (!el) return
     const distance = touches => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY)
     const midpoint = touches => ({ x: (touches[0].clientX + touches[1].clientX) / 2, y: (touches[0].clientY + touches[1].clientY) / 2 })
+    const applyPinch = () => {
+      pinchFrame.current = null
+      const start = pinch.current, next = pendingPinch.current
+      if (!start || !next) return
+      anchorAt(next.midpoint.x, next.midpoint.y)
+      setZoom(Math.max(.5, Math.min(3, start.zoom * next.distance / start.distance)))
+    }
     const start = e => {
       if (e.touches.length !== 2) return
       const mid = midpoint(e.touches)
       anchorAt(mid.x, mid.y)
-      pinch.current = { distance: distance(e.touches), zoom }
+      pinch.current = { distance: distance(e.touches), zoom: zoomRef.current }
     }
     const move = e => {
       if (!pinch.current || e.touches.length !== 2) return
       e.preventDefault()
-      const now = performance.now()
-      if (now - lastPinchUpdate.current < 45) return
-      lastPinchUpdate.current = now
-      const mid = midpoint(e.touches)
-      anchorAt(mid.x, mid.y)
-      setZoom(Math.max(.5, Math.min(3, pinch.current.zoom * distance(e.touches) / pinch.current.distance)))
+      pendingPinch.current = { distance: distance(e.touches), midpoint: midpoint(e.touches) }
+      if (!pinchFrame.current) pinchFrame.current = requestAnimationFrame(applyPinch)
     }
     const end = e => {
-      if (e.touches.length < 2) { pinch.current = null; setTimeout(() => { zoomAnchor.current = null }, 80) }
+      if (e.touches.length < 2) {
+        if (pinchFrame.current) {
+          cancelAnimationFrame(pinchFrame.current)
+          applyPinch()
+        }
+        pinch.current = null
+        pendingPinch.current = null
+        setTimeout(() => { zoomAnchor.current = null }, 80)
+      }
     }
     el.addEventListener('touchstart', start, { passive: true })
     el.addEventListener('touchmove', move, { passive: false })
     el.addEventListener('touchend', end, { passive: true })
     el.addEventListener('touchcancel', end, { passive: true })
     return () => {
+      if (pinchFrame.current) cancelAnimationFrame(pinchFrame.current)
+      pinchFrame.current = null
+      pendingPinch.current = null
       el.removeEventListener('touchstart', start)
       el.removeEventListener('touchmove', move)
       el.removeEventListener('touchend', end)
       el.removeEventListener('touchcancel', end)
     }
-  }, [pdf, zoom, page])
+  }, [pdf, page])
 
   const zoomBy = amount => {
     const x = innerWidth / 2, y = innerHeight / 2
@@ -128,9 +143,17 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
     clearTimeout(timer.current)
     timer.current = setTimeout(() => {
       const s = getSelection(); const text = s?.toString().trim().replace(/\s+/g, ' ')
-      if (!text || text.length > 400 || !s.rangeCount) return
+      if (!text || text.length > 400 || !s.rangeCount) {
+        setSel(null)
+        setPopupOpen(false)
+        return
+      }
       const node = s.anchorNode?.parentElement?.closest('[data-page]')
-      if (!node) return
+      if (!node) {
+        setSel(null)
+        setPopupOpen(false)
+        return
+      }
       const anchor = s.anchorNode?.parentElement
       const layer = anchor?.closest('.textLayer')
       const spans = [...(layer?.querySelectorAll('span') || [])]
