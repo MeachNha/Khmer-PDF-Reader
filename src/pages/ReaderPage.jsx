@@ -4,11 +4,69 @@ import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
 import { ArrowLeft, ZoomIn, ZoomOut, Bookmark, Palette, Rows3, Square, ChevronLeft, ChevronRight, StickyNote, Trash2 } from 'lucide-react'
 import PDFPage from '../components/PDFPage'
 import TranslationPopup from '../components/TranslationPopup'
-import { dbGet, dbPut, dbAll, uid } from '../db/indexedDB'
+import { dbGet, dbPut, dbDel, dbAll, uid } from '../db/indexedDB'
 import { getSettings, saveSettings } from '../services/translationService'
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 
 const BG = { white: 'bg-slate-200', cream: 'bg-amber-100', dark: 'bg-neutral-900' }
+
+function formatWordNote(word) {
+  return [
+    `${word.level} · ${word.ipa.replace(/^\/|\/$/g, '')} · ${word.partOfSpeech}`,
+    `Meaning: ${word.meaning}`, word.khmerTranslation && `Khmer: ${word.khmerTranslation}`,
+    `Ex: ${word.example}`,
+    `Synonyms: ${word.synonyms.join(', ') || 'None'}`, `Antonyms: ${word.antonyms.join(', ') || 'None'}`
+  ].filter(Boolean).join('\n')
+}
+
+function wordRectsInSelection(selection, word, pageNode) {
+  const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const boundary = `(^|[^A-Za-z0-9_])(${escaped})(?=$|[^A-Za-z0-9_])`
+  if (!new RegExp(boundary, 'i').test(selection.text)) return []
+
+  const pageRect = pageNode.getBoundingClientRect()
+  const selectedRects = selection.rects.map(r => ({
+    left: pageRect.left + r.x * pageRect.width, right: pageRect.left + (r.x + r.w) * pageRect.width,
+    top: pageRect.top + r.y * pageRect.height, bottom: pageRect.top + (r.y + r.h) * pageRect.height
+  }))
+  const layer = pageNode.querySelector('.textLayer')
+  if (!layer || !selectedRects.length) return []
+  const walker = document.createTreeWalker(layer, NodeFilter.SHOW_TEXT)
+  const rects = []
+  let node
+  while ((node = walker.nextNode())) {
+    const pattern = new RegExp(boundary, 'gi')
+    let match
+    while ((match = pattern.exec(node.textContent || ''))) {
+      const start = match.index + match[1].length
+      const range = document.createRange()
+      range.setStart(node, start)
+      range.setEnd(node, start + match[2].length)
+      for (const rect of range.getClientRects()) {
+        const xCenter = rect.left + rect.width / 2, yCenter = rect.top + rect.height / 2
+        if (!selectedRects.some(r => xCenter >= r.left && xCenter <= r.right && yCenter >= r.top && yCenter <= r.bottom)) continue
+        const x = Math.max(0, (rect.left - pageRect.left) / pageRect.width)
+        const y = Math.max(0, (rect.top - pageRect.top) / pageRect.height)
+        const right = Math.min(1, (rect.right - pageRect.left) / pageRect.width)
+        const bottom = Math.min(1, (rect.bottom - pageRect.top) / pageRect.height)
+        if (right > x && bottom > y) rects.push({ x, y, w: right - x, h: bottom - y })
+      }
+    }
+  }
+  return rects
+}
+
+function findSavedNote(annotations, selection, bookId) {
+  const text = selection.text.trim().replace(/\s+/g, ' ').toLowerCase()
+  return annotations.find(annotation => {
+    if (annotation.kind !== 'note' || annotation.bookId !== bookId || annotation.page !== selection.page) return false
+    if (annotation.text.trim().replace(/\s+/g, ' ').toLowerCase() === text) return true
+    return (annotation.rects || []).some(saved => selection.rects.some(current =>
+      saved.x < current.x + current.w && saved.x + saved.w > current.x &&
+      saved.y < current.y + current.h && saved.y + saved.h > current.y
+    ))
+  })
+}
 
 export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) {
   const [book, setBook] = useState(), [pdf, setPdf] = useState(), [dim, setDim] = useState()
@@ -144,7 +202,7 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
   const check = useCallback(() => {
     clearTimeout(timer.current)
     timer.current = setTimeout(() => {
-      if (Date.now() < popupInteraction.current) return
+      if (Date.now() < popupInteraction.current || document.activeElement?.closest('[data-translation-popup]')) return
       const s = getSelection(); const text = s?.toString().trim().replace(/\s+/g, ' ')
       if (!text || !s.rangeCount) return
       const node = s.anchorNode?.parentElement?.closest('[data-page]')
@@ -189,7 +247,63 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
     setAnnotations(items => [rec, ...items])
     setMsg(kind === 'highlight' ? 'Highlight saved' : 'Note saved'); setTimeout(() => setMsg(''), 1400)
   }
-  const deleteAnnotation = async item => { await dbDel('annotations', item.id); setAnnotations(items => items.filter(a => a.id !== item.id)) }
+  const saveAutoNotes = async (words, unmatched = []) => {
+    const pageNode = scroller.current?.querySelector(`[data-page="${sel.page}"]`)
+    if (!pageNode) throw new Error('Could not find the selected page. Select the paragraph again and retry.')
+    const notes = words.map(word => ({
+      ...word, id: uid(), kind: 'auto-note', text: word.word, note: formatWordNote(word), color: 'yellow',
+      rects: wordRectsInSelection(sel, word.word, pageNode), bookId, book: book.name, page: sel.page, date: Date.now()
+    }))
+    const located = notes.filter(item => item.rects.length)
+    const skipped = notes.filter(item => !item.rects.length).map(item => item.text)
+    if (!located.length) throw new Error('Could not locate the important words in the selected paragraph. Select the text again and retry.')
+    const newNotes = located.filter(item => !annotations.some(existing =>
+      existing.kind === 'auto-note' && existing.bookId === bookId && existing.page === sel.page &&
+      existing.text.toLowerCase() === item.text.toLowerCase() && existing.level === item.level && existing.meaning === item.meaning
+    ))
+    if (newNotes.length) {
+      await Promise.all(newNotes.map(item => dbPut('annotations', item)))
+      setAnnotations(items => [...newNotes, ...items])
+    }
+    const status = []
+    if (newNotes.length) status.push(`Saved ${newNotes.length} word note${newNotes.length === 1 ? '' : 's'}`)
+    if (located.length > newNotes.length) status.push(`${located.length - newNotes.length} already saved`)
+    if (skipped.length) status.push(`could not locate ${skipped.join(', ')}`)
+    if (unmatched.length) status.push(`not found in selection: ${unmatched.join(', ')}`)
+    setMsg(status.join('; '))
+    setTimeout(() => setMsg(''), 2200)
+    return { count: newNotes.length, alreadySaved: newNotes.length === 0 }
+  }
+  const saveWordAutoNote = async word => {
+    const pageNode = scroller.current?.querySelector(`[data-page="${sel.page}"]`)
+    if (!pageNode) throw new Error('Could not find the selected page. Select the word again and retry.')
+    const rects = wordRectsInSelection(sel, word.word, pageNode)
+    if (!rects.length) throw new Error('Could not locate this word on the page. Select it again and retry.')
+    const existing = annotations.find(item =>
+      item.kind === 'auto-note' && item.bookId === bookId && item.page === sel.page &&
+      item.text.toLowerCase() === word.word.toLowerCase() && item.level === word.level
+    )
+    if (existing) return { saved: true, alreadySaved: true }
+    const record = {
+      ...word, id: uid(), kind: 'auto-note', text: word.word, note: formatWordNote(word), color: 'yellow',
+      rects, bookId, book: book.name, page: sel.page, date: Date.now()
+    }
+    await dbPut('annotations', record)
+    setAnnotations(items => [record, ...items])
+    setMsg(`Saved ${word.word} to Notes`); setTimeout(() => setMsg(''), 1800)
+    return { saved: true }
+  }
+  const deleteAnnotation = async item => {
+    try {
+      await dbDel('annotations', item.id)
+      setAnnotations(items => items.filter(a => a.id !== item.id))
+      setMsg('Note deleted'); setTimeout(() => setMsg(''), 1400)
+      return true
+    } catch (e) {
+      setMsg(`Could not delete note: ${e.message}`); setTimeout(() => setMsg(''), 2200)
+      return false
+    }
+  }
   const addBookmark = async () => {
     const note = prompt('Add a note (optional)') ?? ''
     await dbPut('bookmarks', { id: uid(), bookId, book: book.name, page, note, date: Date.now() })
@@ -200,6 +314,7 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
   }
   const ib = 'p-2 rounded-full active:bg-black/10'
   const dark = theme === 'dark'
+  const savedNote = sel && findSavedNote(annotations, sel, bookId)
 
   if (err) return <div className="p-6">{err} <button className="underline" onClick={onBack}>Back</button></div>
   return (
@@ -221,9 +336,9 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
       <div ref={scroller} className="flex-1 overflow-auto p-2" style={{ touchAction: 'pan-x pan-y', WebkitOverflowScrolling: 'touch', overscrollBehavior: 'contain' }}>
         {!pdf && <div className="p-8 text-center">Loading…</div>}
         {pdf && (single
-          ? <PDFPage key={page + '-' + scale} pdf={pdf} n={page} scale={scale} dim={dim} annotations={annotations.filter(a => a.page === page)} />
+          ? <PDFPage key={page + '-' + scale} pdf={pdf} n={page} scale={scale} dim={dim} annotations={annotations.filter(a => a.page === page)} onDeleteAnnotation={deleteAnnotation} />
           : Array.from({ length: pdf.numPages }, (_, i) =>
-              <PDFPage key={i} pdf={pdf} n={i + 1} scale={scale} dim={dim} onVisible={setPage} annotations={annotations.filter(a => a.page === i + 1)} />))}
+              <PDFPage key={i} pdf={pdf} n={i + 1} scale={scale} dim={dim} onVisible={setPage} annotations={annotations.filter(a => a.page === i + 1)} onDeleteAnnotation={deleteAnnotation} />))}
       </div>
       {zoom > 1 && pdf && <div className="pointer-events-none fixed inset-x-0 top-1/2 z-30 flex -translate-y-1/2 justify-between px-2">
         <button aria-label="Scroll PDF left" title="Scroll left" className="pointer-events-auto rounded-full bg-slate-900/65 p-2 text-white shadow-lg active:bg-indigo-700" onClick={() => scroller.current?.scrollBy({ left: -Math.round(scroller.current.clientWidth * .7), behavior: 'smooth' })}><ChevronLeft size={22} /></button>
@@ -234,8 +349,8 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
         <button className={ib} onClick={() => goTo(page + 1)}><ChevronRight /></button></div>}
       {pdf && <div className="h-1 bg-black/10"><div className="h-full bg-indigo-500" style={{ width: `${(page / pdf.numPages) * 100}%` }} /></div>}
       {msg && <div className="fixed bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-slate-900 px-4 py-2 text-sm text-white">{msg}</div>}
-      {showNotes && <div className="fixed right-3 top-14 z-40 max-h-[70vh] w-[min(92vw,24rem)] overflow-y-auto rounded-2xl bg-white p-4 text-slate-800 shadow-xl"><div className="mb-3 flex items-center justify-between font-semibold">Notes & highlights <button onClick={() => setShowNotes(false)} className="px-2 text-xl">×</button></div>{!annotations.length && <p className="text-sm text-slate-500">Select text, then save a note or highlight.</p>}{annotations.map(a => <div key={a.id} className="mb-2 rounded-xl bg-slate-50 p-3"><div className="text-xs text-slate-400">{a.kind === 'highlight' ? `${a.color} highlight` : 'Note'} · page {a.page}</div><div className="text-sm font-medium">{a.text}</div>{a.note && <div className="mt-1 whitespace-pre-wrap text-sm text-slate-600">{a.note}</div>}<button className="mt-1 text-xs text-red-600" onClick={() => deleteAnnotation(a)}><Trash2 size={13} className="mr-1 inline" />Delete</button></div>)}</div>}
-      {sel && <TranslationPopup sel={sel} compact={!popupOpen} onExpand={() => setPopupOpen(true)} onInteract={() => { popupInteraction.current = Date.now() + 1200 }} onSave={saveWord} onQuote={saveQuote} onHighlight={(color, note) => saveAnnotation('highlight', note, color)} onNote={note => saveAnnotation('note', note)} onSettings={onSettings} onClose={() => { selectionRef.current = null; setSel(null); setPopupOpen(false); getSelection()?.removeAllRanges() }} />}
+      {showNotes && <div className="fixed right-3 top-14 z-40 max-h-[70vh] w-[min(92vw,24rem)] overflow-y-auto rounded-2xl bg-white p-4 text-slate-800 shadow-xl"><div className="mb-3 flex items-center justify-between font-semibold">Notes & highlights <button onClick={() => setShowNotes(false)} className="px-2 text-xl">×</button></div>{!annotations.length && <p className="text-sm text-slate-500">Select text, then save a note or highlight.</p>}{annotations.map(a => <div key={a.id} className="mb-2 rounded-xl bg-slate-50 p-3"><div className="text-xs text-slate-400">{a.kind === 'auto-note' ? 'Word meaning' : a.kind === 'highlight' ? `${a.color} highlight` : 'Note'} · page {a.page}</div><div className="text-sm font-medium">{a.text}</div>{a.note && <div className="mt-1 whitespace-pre-wrap text-sm text-slate-600">{a.note}</div>}<button className="mt-1 text-xs text-red-600" onClick={() => deleteAnnotation(a)}><Trash2 size={13} className="mr-1 inline" />Delete</button></div>)}</div>}
+      {sel && <TranslationPopup sel={sel} savedNote={savedNote} compact={!popupOpen} onExpand={() => setPopupOpen(true)} onInteract={() => { popupInteraction.current = Date.now() + 1200 }} onSave={saveWord} onQuote={saveQuote} onHighlight={(color, note) => saveAnnotation('highlight', note, color)} onNote={note => saveAnnotation('note', note)} onAutoNote={saveAutoNotes} onSaveWordNote={saveWordAutoNote} onSettings={onSettings} onClose={() => { selectionRef.current = null; setSel(null); setPopupOpen(false); getSelection()?.removeAllRanges() }} />}
     </div>
   )
 }

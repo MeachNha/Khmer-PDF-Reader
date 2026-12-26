@@ -1,13 +1,13 @@
 import { useEffect, useState } from 'react'
-import { Library, Languages, Bookmark, Settings, WifiOff, Quote } from 'lucide-react'
+import { Library, Bookmark, Settings, WifiOff, Quote, StickyNote } from 'lucide-react'
 import LibraryPage from './pages/LibraryPage'
 import ReaderPage from './pages/ReaderPage'
-import VocabularyPage from './pages/VocabularyPage'
 import BookmarksPage from './pages/BookmarksPage'
 import SettingsPage from './pages/SettingsPage'
 import QuotesPage from './pages/QuotesPage'
+import NotesPage from './pages/NotesPage'
 
-const TABS = [['library', 'Library', Library], ['vocab', 'Vocabulary', Languages], ['quotes', 'Quotes', Quote], ['bookmarks', 'Bookmarks', Bookmark], ['settings', 'Settings', Settings]]
+const TABS = [['library', 'Library', Library], ['notes', 'Notes', StickyNote], ['quotes', 'Quotes', Quote], ['bookmarks', 'Bookmarks', Bookmark], ['settings', 'Settings', Settings]]
 
 export default function App() {
   const [tab, setTab] = useState('library'), [reading, setReading] = useState(null), [online, setOnline] = useState(navigator.onLine)
@@ -29,7 +29,7 @@ export default function App() {
       {!online && <div className="flex items-center justify-center gap-2 bg-amber-100 py-1 text-sm text-amber-800"><WifiOff size={14} />Offline: reading works, translation needs internet</div>}
       <main className="pb-20 md:pb-4">
         {tab === 'library' && <LibraryPage onOpen={setReading} />}
-        {tab === 'vocab' && <VocabularyPage />}
+        {tab === 'notes' && <NotesPage />}
         {tab === 'bookmarks' && <BookmarksPage onOpen={setReading} />}
         {tab === 'quotes' && <QuotesPage onOpen={(id, page) => setReading({ id, page })} />}
         {tab === 'settings' && <SettingsPage />}
