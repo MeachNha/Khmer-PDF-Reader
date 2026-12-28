@@ -11,7 +11,10 @@ import OpinionsPage from './pages/OpinionsPage'
 const TABS = [['library', 'Library', Library], ['notes', 'Notes', StickyNote], ['opinions', 'Opinion', MessageSquare], ['quotes', 'Quotes', Quote], ['bookmarks', 'Bookmarks', Bookmark], ['settings', 'Settings', Settings]]
 
 export default function App() {
-  const [tab, setTab] = useState('library'), [reading, setReading] = useState(null), [online, setOnline] = useState(navigator.onLine)
+  const [tab, setTab] = useState(() => {
+    const params = new URLSearchParams(window.location.search)
+    return params.has('sharedBackup') || params.has('sharedBackupError') ? 'settings' : 'library'
+  }), [reading, setReading] = useState(null), [online, setOnline] = useState(navigator.onLine)
   useEffect(() => {
     const on = () => setOnline(true), off = () => setOnline(false)
     addEventListener('online', on); addEventListener('offline', off)

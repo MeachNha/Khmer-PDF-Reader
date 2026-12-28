@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Download, Upload } from 'lucide-react'
 import { dbAll, dbPut } from '../db/indexedDB'
 import { getSettings, saveSettings, clearCache, testGeminiTranslationConnection, testOpenRouterTranslationConnection, DEFAULT_OPENROUTER_TRANSLATION_MODEL } from '../services/translationService'
 import { clearExplanationCache, defaultModel, testAIConnection } from '../services/aiService'
+import { clearSharedBackup, readSharedBackup } from '../services/sharedBackup'
 
 const links = { gemini: ['Google AI Studio', 'https://aistudio.google.com/app/apikey'], groq: ['Groq console', 'https://console.groq.com/keys'], openrouter: ['OpenRouter', 'https://openrouter.ai/keys'] }
 const BACKUP_FORMAT = 'khmer-reader-backup'
@@ -64,10 +65,49 @@ export default function SettingsPage() {
     return hasChanges ? migrated : current
   }), [ok, setOk] = useState(''), [showKey, setShowKey] = useState(false), [showTranslationKey, setShowTranslationKey] = useState(false), [testing, setTesting] = useState(false)
   const [backupMessage, setBackupMessage] = useState(''), [backupError, setBackupError] = useState(false), [backupBusy, setBackupBusy] = useState(false)
+  const [sharedBackupFile, setSharedBackupFile] = useState(null)
   const [testingTranslationKey, setTestingTranslationKey] = useState(false), [translationKeyMessage, setTranslationKeyMessage] = useState(''), [translationKeyError, setTranslationKeyError] = useState(false)
   const [exportSelection, setExportSelection] = useState({ notes: true, opinions: true, quotes: true, bookmarks: true, settings: true })
   const fileInput = useRef(null)
   const set = p => { const n = { ...s, ...p }; setS(n); saveSettings(n) }
+  useEffect(() => {
+    const url = new URL(window.location.href)
+    const shared = url.searchParams.get('sharedBackup') === '1'
+    const shareError = url.searchParams.get('sharedBackupError')
+    if (!shared && !shareError) return
+
+    url.searchParams.delete('sharedBackup')
+    url.searchParams.delete('sharedBackupError')
+    window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`)
+
+    if (shareError) {
+      setBackupError(true)
+      setBackupMessage(shareError === 'invalid'
+        ? 'The shared file was not a single, non-empty JSON file. Choose a Khmer Reader backup to import.'
+        : 'Could not receive the shared file. Please share it again or choose the backup file here.')
+      return
+    }
+
+    let active = true
+    const loadSharedBackup = async () => {
+      try {
+        const file = await readSharedBackup()
+        if (!file) throw new Error('No shared backup was found. Please share it again or choose the file here.')
+        if (active) {
+          setSharedBackupFile(file)
+          setBackupError(false)
+          setBackupMessage(`${file.name} received. Tap “Import shared backup” to review and import it.`)
+        }
+      } catch (error) {
+        if (active) {
+          setBackupError(true)
+          setBackupMessage(`Could not open the shared backup: ${error.message}`)
+        }
+      }
+    }
+    void loadSharedBackup()
+    return () => { active = false }
+  }, [])
   const provider = s.aiProvider || 'gemini', field = 'w-full rounded-xl border bg-white p-3'
   const test = async () => { setTesting(true); setOk('Testing…'); try { await testAIConnection(); setOk('Connection successful.') } catch (e) { setOk(e.message) } finally { setTesting(false) } }
   const testTranslationKey = async () => {
@@ -117,11 +157,9 @@ export default function SettingsPage() {
       setBackupBusy(false)
     }
   }
-  const importBackup = async event => {
-    const file = event.target.files?.[0]
-    event.target.value = ''
-    if (!file) return
+  const importBackupFile = async (file, isShared = false) => {
     setBackupBusy(true); setBackupMessage(''); setBackupError(false)
+    let clearReceivedFile = false
     try {
       const backup = JSON.parse(await file.text())
       if (!backup || typeof backup !== 'object' || Array.isArray(backup)) {
@@ -170,6 +208,7 @@ export default function SettingsPage() {
       ].filter(Boolean).join(', ')
       if (!newRecords.length && !backup.settings) {
         setBackupMessage(`No new items to import. Skipped ${skipped} existing item${skipped === 1 ? '' : 's'}.`)
+        clearReceivedFile = true
         return
       }
       if (!confirm(`Import backup: ${summary}?${backup.settings ? ' The backup may contain AI API keys.' : ''}`)) return
@@ -192,13 +231,28 @@ export default function SettingsPage() {
         setBackupMessage(`Imported ${importedCounts.notes} notes, ${importedCounts.opinions} opinions, ${importedCounts.quotes} quotes, and ${importedCounts.bookmarks} bookmarks; ${failed} item${failed === 1 ? '' : 's'} failed. ${skipped} existing item${skipped === 1 ? '' : 's'} skipped.`)
       } else {
         setBackupMessage(`Imported ${importedCounts.notes} notes, ${importedCounts.opinions} opinions, ${importedCounts.quotes} quotes, and ${importedCounts.bookmarks} bookmarks; skipped ${skipped} existing item${skipped === 1 ? '' : 's'}.${backup.settings ? ' Settings restored.' : ''}${unmatchedBooks ? ` ${unmatchedBooks} item${unmatchedBooks === 1 ? '' : 's'} could not be linked to a book with the same title.` : ''}`)
+        clearReceivedFile = true
       }
     } catch (e) {
       setBackupError(true)
       setBackupMessage(`Could not import backup: ${e.message}`)
     } finally {
+      if (isShared && clearReceivedFile) {
+        try {
+          await clearSharedBackup()
+          setSharedBackupFile(null)
+        } catch (error) {
+          setBackupError(true)
+          setBackupMessage(`Import finished, but the received backup could not be cleared: ${error.message}`)
+        }
+      }
       setBackupBusy(false)
     }
+  }
+  const importBackup = event => {
+    const file = event.target.files?.[0]
+    event.target.value = ''
+    if (file) void importBackupFile(file)
   }
   return <div className="mx-auto max-w-xl space-y-5 p-4"><h1 className="text-xl font-semibold">Settings</h1>
     <section className="space-y-3 rounded-2xl bg-white p-4 shadow-sm"><h2 className="font-semibold">AI explanations</h2><label className="block"><span className="text-sm text-slate-500">Provider</span><select className={field} value={provider} onChange={e => { const aiProvider = e.target.value; set({ aiProvider, aiModel: defaultModel(aiProvider) }) }}><option value="gemini">Gemini (Google AI Studio)</option><option value="groq">Groq</option><option value="openrouter">OpenRouter</option></select></label>
@@ -211,6 +265,7 @@ export default function SettingsPage() {
     <section className="space-y-3 rounded-2xl bg-white p-4 shadow-sm">
       <h2 className="font-semibold">Export and import</h2>
       <p className="text-sm text-slate-500">Choose what to export. Imported items already on this device are skipped. PDFs are not included; add the books on the other device first so saved items can be linked by book title. When Settings is selected, the backup may include your AI API keys, so keep the file private.</p>
+      <p className="text-sm text-slate-500">After installing Khmer Reader on a supported Android device, share a JSON backup from Telegram to the app. On iPhone or iPad, choose Share → Save to Files in Telegram, then import the saved JSON here.</p>
       <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm">
         {Object.entries(exportSelection).map(([name, selected]) => <label key={name} className="flex items-center gap-2 capitalize">
           <input type="checkbox" checked={selected} onChange={event => setExportSelection(current => ({ ...current, [name]: event.target.checked }))} />
@@ -219,6 +274,7 @@ export default function SettingsPage() {
       </div>
       <div className="flex flex-wrap gap-2">
         <button type="button" disabled={backupBusy} onClick={exportBackup} className="flex items-center gap-2 rounded-full bg-indigo-600 px-4 py-2 text-white disabled:opacity-50"><Download size={16} />Export backup</button>
+        {sharedBackupFile && <button type="button" disabled={backupBusy} onClick={() => void importBackupFile(sharedBackupFile, true)} className="flex items-center gap-2 rounded-full bg-indigo-100 px-4 py-2 text-indigo-700 disabled:opacity-50"><Upload size={16} />Import shared backup</button>}
         <button type="button" disabled={backupBusy} onClick={() => fileInput.current?.click()} className="flex items-center gap-2 rounded-full bg-slate-100 px-4 py-2 text-slate-700 disabled:opacity-50"><Upload size={16} />Import backup</button>
         <input ref={fileInput} type="file" accept="application/json,.json" className="hidden" onChange={importBackup} />
       </div>
