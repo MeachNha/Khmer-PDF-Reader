@@ -25,7 +25,7 @@ function getWordDetails(annotation) {
 }
 
 // Renders one page: a canvas for looks + a real PDF.js text layer for selection.
-export default function PDFPage({ pdf, n, scale, dim, onVisible, annotations = [], onDeleteAnnotation }) {
+export default function PDFPage({ pdf, n, scale, dim, annotations = [], onDeleteAnnotation }) {
   const wrap = useRef(), canvas = useRef(), text = useRef()
   const noteCard = useRef()
   const [vis, setVis] = useState(false)
@@ -35,9 +35,8 @@ export default function PDFPage({ pdf, n, scale, dim, onVisible, annotations = [
 
   useEffect(() => {
     const near = new IntersectionObserver(([e]) => setVis(e.isIntersecting), { rootMargin: '800px' })
-    const mid = new IntersectionObserver(([e]) => e.isIntersecting && onVisible?.(n), { threshold: 0.5 })
-    near.observe(wrap.current); mid.observe(wrap.current)
-    return () => { near.disconnect(); mid.disconnect() }
+    near.observe(wrap.current)
+    return () => near.disconnect()
   }, [n])
 
   useEffect(() => {
@@ -64,21 +63,29 @@ export default function PDFPage({ pdf, n, scale, dim, onVisible, annotations = [
     if (!activeNote) return
     const position = () => {
       const margin = 8
-      const viewportWidth = window.visualViewport?.width || innerWidth
-      const viewportHeight = window.visualViewport?.height || innerHeight
+      const viewport = window.visualViewport
+      const viewportWidth = viewport?.width || innerWidth
+      const viewportHeight = viewport?.height || innerHeight
+      const offsetLeft = viewport?.offsetLeft || 0
+      const offsetTop = viewport?.offsetTop || 0
+      const mobile = viewportWidth <= 420
       const card = noteCard.current?.getBoundingClientRect()
       const width = card?.width || Math.min(viewportWidth * 0.9, 288)
-      const maxHeight = Math.max(120, viewportHeight - margin * 2)
+      const maxHeight = Math.max(120, mobile ? viewportHeight * 0.72 : viewportHeight - margin * 2)
       const height = Math.min(card?.height || 160, maxHeight)
-      const left = Math.max(margin, Math.min(activeNote.left - width / 2, viewportWidth - width - margin))
+      const left = mobile
+        ? offsetLeft + margin
+        : offsetLeft + Math.max(margin, Math.min(activeNote.left - width / 2, viewportWidth - width - margin))
       const below = activeNote.top + margin
       const above = activeNote.top - height - margin
-      const top = below + height <= viewportHeight - margin
-        ? below
-        : above >= margin
-          ? above
-          : Math.max(margin, Math.min(below, viewportHeight - height - margin))
-      setNotePosition({ left, top, maxHeight })
+      const top = mobile
+        ? offsetTop + viewportHeight - height - margin
+        : below + height <= viewportHeight - margin
+          ? below
+          : above >= margin
+            ? above
+            : Math.max(offsetTop + margin, Math.min(below, offsetTop + viewportHeight - height - margin))
+      setNotePosition({ left, top, maxHeight, mobile })
     }
     position()
     window.addEventListener('resize', position)
@@ -125,12 +132,12 @@ export default function PDFPage({ pdf, n, scale, dim, onVisible, annotations = [
         left: notePosition?.left ?? 8,
         top: notePosition?.top ?? 8
       }} onClick={event => event.stopPropagation()}>
-        <button type="button" aria-label="Close word meaning" title="Close" className="absolute -right-2 -top-2 z-10 rounded-full bg-slate-900 p-2 text-white shadow-lg ring-2 ring-white transition hover:scale-105 hover:bg-indigo-600" onClick={() => setActiveNote(null)}><X size={16} /></button>
-        <div ref={noteCard} className="w-[min(90vw,18rem)] overflow-y-auto overscroll-contain rounded-2xl border border-white bg-gradient-to-b from-white to-slate-50 p-4 text-slate-800 shadow-[0_20px_55px_-15px_rgba(15,23,42,0.45)] ring-1 ring-slate-900/10" style={{
+        <button type="button" aria-label="Close word meaning" title="Close" className="absolute -right-2 -top-2 z-20 rounded-full bg-slate-900 p-2 text-white shadow-lg ring-2 ring-white transition hover:scale-105 hover:bg-indigo-600" onClick={() => setActiveNote(null)}><X size={16} /></button>
+        <div ref={noteCard} className="w-[min(90vw,22rem)] overflow-y-auto overscroll-contain rounded-2xl border border-white bg-gradient-to-b from-white to-slate-50 p-4 text-slate-800 shadow-[0_20px_55px_-15px_rgba(15,23,42,0.45)] ring-1 ring-slate-900/10" style={{
           maxHeight: notePosition?.maxHeight ?? 'calc(100dvh - 1rem)',
           WebkitOverflowScrolling: 'touch'
         }}>
-          <div className="mb-3 flex items-start justify-between gap-2 border-b border-slate-200/80 pb-3">
+          <div className="sticky top-0 z-10 mb-3 flex items-start justify-between gap-2 border-b border-slate-200/80 bg-gradient-to-b from-white to-slate-50 pb-3 pt-1">
             <div className="min-w-0">
               <div className="mb-2 inline-flex rounded-full bg-indigo-50 px-2.5 py-1 text-[10px] font-bold uppercase tracking-wider text-indigo-700">{activeNote.annotation.kind === 'note' ? 'Personal note' : 'Word meaning'}</div>
               <div className="flex min-w-0 flex-wrap items-center gap-2">

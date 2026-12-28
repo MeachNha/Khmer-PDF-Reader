@@ -152,4 +152,4 @@ export async function testAIConnection() {
   if (!navigator.onLine) throw new Error('You are offline. AI explanations need internet.')
   return providers[provider]({ text: 'Reply with OK only.', apiKey, model, prompt: 'Reply with OK only.' })
 }
-export function clearExplanationCache() { Object.keys(localStorage).filter(k => k.startsWith('explain:') || k.startsWith('paragraph:') || k.startsWith('word:') || k.startsWith('grammar:') || k.startsWith('auto-note:')).forEach(k => localStorage.removeItem(k)) }
+export function clearExplanationCache() { Object.keys(localStorage).filter(k => k.startsWith('explain:') || k.startsWith('paragraph:') || k.startsWith('word:') || k.startsWith('grammar:') || k.startsWith('auto-note:') || k.startsWith('formal-translation:')).forEach(k => localStorage.removeItem(k)) }

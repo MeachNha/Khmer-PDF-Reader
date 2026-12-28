@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react'
 import { Download, Upload } from 'lucide-react'
 import { dbAll, dbPut } from '../db/indexedDB'
-import { getSettings, saveSettings, clearCache } from '../services/translationService'
+import { getSettings, saveSettings, clearCache, testGeminiTranslationConnection, testOpenRouterTranslationConnection, DEFAULT_OPENROUTER_TRANSLATION_MODEL } from '../services/translationService'
 import { clearExplanationCache, defaultModel, testAIConnection } from '../services/aiService'
 
 const links = { gemini: ['Google AI Studio', 'https://aistudio.google.com/app/apikey'], groq: ['Groq console', 'https://console.groq.com/keys'], openrouter: ['OpenRouter', 'https://openrouter.ai/keys'] }
@@ -24,6 +24,7 @@ function recordKey(store, record) {
     return JSON.stringify([record.kind, book, record.page ?? '', text, normalize(record.level), note])
   }
   if (store === 'quotes') return JSON.stringify([book, text])
+  if (store === 'opinions') return JSON.stringify([book, normalize(record.title), text])
   return JSON.stringify([book, record.page ?? '', normalize(record.note)])
 }
 
@@ -49,34 +50,54 @@ function getNewRecords(incoming, existing, store, linkToLocalBook) {
 export default function SettingsPage() {
   const [s, setS] = useState(() => {
     const current = getSettings()
+    const migrated = { ...current }
+    let hasChanges = false
     if (current.aiProvider === 'groq' && current.aiModel === 'llama-3.3-70b-versatile') {
-      const migrated = { ...current, aiModel: defaultModel('groq') }
-      saveSettings(migrated)
-      return migrated
+      migrated.aiModel = defaultModel('groq')
+      hasChanges = true
     }
-    return current
-  }), [ok, setOk] = useState(''), [showKey, setShowKey] = useState(false), [testing, setTesting] = useState(false)
+    if (current.openrouterTranslateModel === 'meta-llama/llama-3.3-70b-instruct:free') {
+      migrated.openrouterTranslateModel = DEFAULT_OPENROUTER_TRANSLATION_MODEL
+      hasChanges = true
+    }
+    if (hasChanges) saveSettings(migrated)
+    return hasChanges ? migrated : current
+  }), [ok, setOk] = useState(''), [showKey, setShowKey] = useState(false), [showTranslationKey, setShowTranslationKey] = useState(false), [testing, setTesting] = useState(false)
   const [backupMessage, setBackupMessage] = useState(''), [backupError, setBackupError] = useState(false), [backupBusy, setBackupBusy] = useState(false)
-  const [exportSelection, setExportSelection] = useState({ notes: true, quotes: true, bookmarks: true, settings: true })
+  const [testingTranslationKey, setTestingTranslationKey] = useState(false), [translationKeyMessage, setTranslationKeyMessage] = useState(''), [translationKeyError, setTranslationKeyError] = useState(false)
+  const [exportSelection, setExportSelection] = useState({ notes: true, opinions: true, quotes: true, bookmarks: true, settings: true })
   const fileInput = useRef(null)
   const set = p => { const n = { ...s, ...p }; setS(n); saveSettings(n) }
   const provider = s.aiProvider || 'gemini', field = 'w-full rounded-xl border bg-white p-3'
   const test = async () => { setTesting(true); setOk('Testing…'); try { await testAIConnection(); setOk('Connection successful.') } catch (e) { setOk(e.message) } finally { setTesting(false) } }
+  const testTranslationKey = async () => {
+    setTestingTranslationKey(true); setTranslationKeyMessage(`Testing ${s.provider === 'openrouter' ? 'OpenRouter' : 'Gemini'} translation key…`); setTranslationKeyError(false)
+    try {
+      const testConnection = s.provider === 'openrouter' ? testOpenRouterTranslationConnection : testGeminiTranslationConnection
+      setTranslationKeyMessage(await testConnection())
+    } catch (e) {
+      setTranslationKeyError(true)
+      setTranslationKeyMessage(e.message)
+    } finally {
+      setTestingTranslationKey(false)
+    }
+  }
   const exportBackup = async () => {
     setBackupBusy(true); setBackupMessage(''); setBackupError(false)
     try {
       const selected = Object.entries(exportSelection).filter(([, include]) => include).map(([name]) => name)
       if (!selected.length) throw new Error('Select at least one data type to export.')
       const stores = selected.some(name => name !== 'settings')
-        ? await Promise.all([dbAll('annotations'), dbAll('quotes'), dbAll('bookmarks')])
-        : [[], [], []]
-      const [annotations, quotes, bookmarks] = stores
+        ? await Promise.all([dbAll('annotations'), dbAll('opinions'), dbAll('quotes'), dbAll('bookmarks')])
+        : [[], [], [], []]
+      const [annotations, opinions, quotes, bookmarks] = stores
       const backup = {
         format: BACKUP_FORMAT,
         version: BACKUP_VERSION,
         exportedAt: new Date().toISOString()
       }
       if (exportSelection.notes) backup.notes = annotations.filter(item => item.kind === 'auto-note' || item.kind === 'note' || (item.kind === 'highlight' && item.note))
+      if (exportSelection.opinions) backup.opinions = opinions
       if (exportSelection.quotes) backup.quotes = quotes
       if (exportSelection.bookmarks) backup.bookmarks = bookmarks
       if (exportSelection.settings) backup.settings = getSettings()
@@ -88,7 +109,7 @@ export default function SettingsPage() {
       link.click()
       link.remove()
       window.setTimeout(() => URL.revokeObjectURL(url), 1000)
-      setBackupMessage(`Exported ${selected.map(name => name === 'notes' ? `${backup.notes.length} notes` : name === 'quotes' ? `${backup.quotes.length} quotes` : name === 'bookmarks' ? `${backup.bookmarks.length} bookmarks` : 'settings').join(', ')}.`)
+      setBackupMessage(`Exported ${selected.map(name => name === 'notes' ? `${backup.notes.length} notes` : name === 'opinions' ? `${backup.opinions.length} opinions` : name === 'quotes' ? `${backup.quotes.length} quotes` : name === 'bookmarks' ? `${backup.bookmarks.length} bookmarks` : 'settings').join(', ')}.`)
     } catch (e) {
       setBackupError(true)
       setBackupMessage(`Could not export backup: ${e.message}`)
@@ -109,15 +130,19 @@ export default function SettingsPage() {
       const validNotes = backup.notes === undefined || (
         isRecordList(backup.notes) && backup.notes.every(item => item.kind === 'auto-note' || item.kind === 'note' || (item.kind === 'highlight' && item.note))
       )
+      const validOpinions = backup.opinions === undefined || (
+        isRecordList(backup.opinions) && backup.opinions.every(item => typeof item.text === 'string' && item.text.trim() && (item.title === undefined || typeof item.title === 'string'))
+      )
       if (backup.format !== BACKUP_FORMAT || backup.version !== BACKUP_VERSION || !validNotes ||
+        !validOpinions ||
         (backup.quotes !== undefined && !isRecordList(backup.quotes)) ||
         (backup.bookmarks !== undefined && !isRecordList(backup.bookmarks)) ||
         (backup.settings !== undefined && (!backup.settings || typeof backup.settings !== 'object' || Array.isArray(backup.settings))) ||
-        !['notes', 'quotes', 'bookmarks', 'settings'].some(name => backup[name] !== undefined)) {
+        !['notes', 'opinions', 'quotes', 'bookmarks', 'settings'].some(name => backup[name] !== undefined)) {
         throw new Error('This file is not a supported Khmer Reader backup.')
       }
-      const [books, existingNotes, existingQuotes, existingBookmarks] = await Promise.all([
-        dbAll('books'), dbAll('annotations'), dbAll('quotes'), dbAll('bookmarks')
+      const [books, existingNotes, existingOpinions, existingQuotes, existingBookmarks] = await Promise.all([
+        dbAll('books'), dbAll('annotations'), dbAll('opinions'), dbAll('quotes'), dbAll('bookmarks')
       ])
       const linkToLocalBook = item => {
         if (!item.book) return item
@@ -125,16 +150,19 @@ export default function SettingsPage() {
         return localBook ? { ...item, bookId: localBook.id } : item
       }
       const newNotes = getNewRecords(backup.notes || [], existingNotes, 'annotations', linkToLocalBook)
+      const newOpinions = getNewRecords(backup.opinions || [], existingOpinions, 'opinions', linkToLocalBook)
       const newQuotes = getNewRecords(backup.quotes || [], existingQuotes, 'quotes', linkToLocalBook)
       const newBookmarks = getNewRecords(backup.bookmarks || [], existingBookmarks, 'bookmarks', linkToLocalBook)
       const newRecords = [
         ...newNotes.records.map(record => ({ store: 'annotations', category: 'notes', record })),
+        ...newOpinions.records.map(record => ({ store: 'opinions', category: 'opinions', record })),
         ...newQuotes.records.map(record => ({ store: 'quotes', category: 'quotes', record })),
         ...newBookmarks.records.map(record => ({ store: 'bookmarks', category: 'bookmarks', record }))
       ]
-      const skipped = newNotes.skipped + newQuotes.skipped + newBookmarks.skipped
+      const skipped = newNotes.skipped + newOpinions.skipped + newQuotes.skipped + newBookmarks.skipped
       const summary = [
         backup.notes && `${newNotes.records.length} new notes`,
+        backup.opinions && `${newOpinions.records.length} new opinions`,
         backup.quotes && `${newQuotes.records.length} new quotes`,
         backup.bookmarks && `${newBookmarks.records.length} new bookmarks`,
         skipped && `${skipped} existing item${skipped === 1 ? '' : 's'} will be skipped`,
@@ -144,7 +172,7 @@ export default function SettingsPage() {
         setBackupMessage(`No new items to import. Skipped ${skipped} existing item${skipped === 1 ? '' : 's'}.`)
         return
       }
-      if (!confirm(`Import backup: ${summary}?${backup.settings ? ' The backup may contain your AI API key.' : ''}`)) return
+      if (!confirm(`Import backup: ${summary}?${backup.settings ? ' The backup may contain AI API keys.' : ''}`)) return
 
       const results = await Promise.allSettled(newRecords.map(({ store, record }) => dbPut(store, record)))
       const failed = results.filter(result => result.status === 'rejected').length
@@ -155,15 +183,15 @@ export default function SettingsPage() {
       const unmatchedBooks = newRecords.filter(({ record }) =>
         record.book && record.bookId && !books.some(book => book.name === record.book)
       ).length
-      const importedCounts = { notes: 0, quotes: 0, bookmarks: 0 }
+      const importedCounts = { notes: 0, opinions: 0, quotes: 0, bookmarks: 0 }
       results.forEach((result, index) => {
         if (result.status === 'fulfilled') importedCounts[newRecords[index].category]++
       })
       if (failed) {
         setBackupError(true)
-        setBackupMessage(`Imported ${importedCounts.notes} notes, ${importedCounts.quotes} quotes, and ${importedCounts.bookmarks} bookmarks; ${failed} item${failed === 1 ? '' : 's'} failed. ${skipped} existing item${skipped === 1 ? '' : 's'} skipped.`)
+        setBackupMessage(`Imported ${importedCounts.notes} notes, ${importedCounts.opinions} opinions, ${importedCounts.quotes} quotes, and ${importedCounts.bookmarks} bookmarks; ${failed} item${failed === 1 ? '' : 's'} failed. ${skipped} existing item${skipped === 1 ? '' : 's'} skipped.`)
       } else {
-        setBackupMessage(`Imported ${importedCounts.notes} notes, ${importedCounts.quotes} quotes, and ${importedCounts.bookmarks} bookmarks; skipped ${skipped} existing item${skipped === 1 ? '' : 's'}.${backup.settings ? ' Settings restored.' : ''}${unmatchedBooks ? ` ${unmatchedBooks} item${unmatchedBooks === 1 ? '' : 's'} could not be linked to a book with the same title.` : ''}`)
+        setBackupMessage(`Imported ${importedCounts.notes} notes, ${importedCounts.opinions} opinions, ${importedCounts.quotes} quotes, and ${importedCounts.bookmarks} bookmarks; skipped ${skipped} existing item${skipped === 1 ? '' : 's'}.${backup.settings ? ' Settings restored.' : ''}${unmatchedBooks ? ` ${unmatchedBooks} item${unmatchedBooks === 1 ? '' : 's'} could not be linked to a book with the same title.` : ''}`)
       }
     } catch (e) {
       setBackupError(true)
@@ -179,10 +207,10 @@ export default function SettingsPage() {
       <div className="text-sm text-slate-500">Get a free key: <a className="text-indigo-600 underline" href={links[provider][1]} target="_blank" rel="noreferrer">{links[provider][0]}</a>. Free-tier limits can change. Your key is stored only on this device.</div>
       <div className="flex flex-wrap gap-2"><button disabled={testing} className="rounded-full bg-indigo-600 px-4 py-2 text-white disabled:opacity-50" onClick={test}>{testing ? 'Testing…' : 'Test connection'}</button><button className="rounded-full bg-slate-100 px-4 py-2" onClick={() => { clearExplanationCache(); setOk('Explanation cache cleared.') }}>Clear explanation cache</button></div>{ok && <p className="text-sm text-slate-600">{ok}</p>}
     </section>
-    <section className="space-y-3 rounded-2xl bg-white p-4 shadow-sm"><label className="block"><span className="text-sm text-slate-500">Translation provider (English → Khmer)</span><select className={field} value={s.provider} onChange={e => set({ provider: e.target.value })}><option value="mymemory">MyMemory (free, default)</option><option value="libre">LibreTranslate (custom URL)</option></select></label>{s.provider === 'libre' && <label className="block"><span className="text-sm text-slate-500">LibreTranslate URL</span><input className={field} value={s.libreUrl} onChange={e => set({ libreUrl: e.target.value })} /></label>}<label className="block"><span className="text-sm text-slate-500">Reading background</span><select className={field} value={s.theme} onChange={e => set({ theme: e.target.value })}><option value="white">White</option><option value="cream">Warm cream</option><option value="dark">Dark</option></select></label><button className="rounded-full bg-slate-800 px-5 py-2 text-white" onClick={() => { clearCache(); setOk('Translation cache cleared.') }}>Clear translation cache</button></section>
+    <section className="space-y-3 rounded-2xl bg-white p-4 shadow-sm"><label className="block"><span className="text-sm text-slate-500">Translation provider (English → Khmer)</span><select className={field} value={s.provider} onChange={e => { set({ provider: e.target.value }); setTranslationKeyMessage('') }}><option value="mymemory">MyMemory (free, default)</option><option value="libre">LibreTranslate (custom URL)</option><option value="gemini">Gemini 3.5 Flash-Lite (free tier, low latency)</option><option value="openrouter">OpenRouter (choose an AI model)</option></select></label>{s.provider === 'libre' && <label className="block"><span className="text-sm text-slate-500">LibreTranslate URL</span><input className={field} value={s.libreUrl} onChange={e => set({ libreUrl: e.target.value })} /></label>}{s.provider === 'gemini' && <><label className="block"><span className="text-sm text-slate-500">Gemini translation API key</span><div className="flex gap-2"><input className={field} type={showTranslationKey ? 'text' : 'password'} autoComplete="off" value={s.geminiTranslateKey || ''} onChange={e => { set({ geminiTranslateKey: e.target.value }); setTranslationKeyMessage('') }} placeholder="Paste a separate Gemini API key" /><button type="button" className="rounded-xl border px-3" onClick={() => setShowTranslationKey(value => !value)}>{showTranslationKey ? 'Hide' : 'Show'}</button></div></label><div className="flex flex-wrap items-center gap-3"><button type="button" disabled={testingTranslationKey || !s.geminiTranslateKey?.trim()} className="rounded-full bg-indigo-600 px-4 py-2 text-white disabled:opacity-50" onClick={testTranslationKey}>{testingTranslationKey ? 'Testing…' : 'Test Gemini key'}</button><p className="text-sm text-slate-500">Gemini Flash-Lite has a free tier with usage limits; Google may use free-tier data to improve products. This key is separate from the AI explanations key. <a className="text-indigo-600 underline" href={links.gemini[1]} target="_blank" rel="noreferrer">Get a Gemini key</a>.</p></div>{translationKeyMessage && <p role={translationKeyError ? 'alert' : 'status'} className={`text-sm ${translationKeyError ? 'text-red-700' : 'text-slate-600'}`}>{translationKeyMessage}</p>}</>}{s.provider === 'openrouter' && <><label className="block"><span className="text-sm text-slate-500">OpenRouter translation API key</span><div className="flex gap-2"><input className={field} type={showTranslationKey ? 'text' : 'password'} autoComplete="off" value={s.openrouterTranslateKey || ''} onChange={e => { set({ openrouterTranslateKey: e.target.value }); setTranslationKeyMessage('') }} placeholder="Paste a separate OpenRouter API key" /><button type="button" className="rounded-xl border px-3" onClick={() => setShowTranslationKey(value => !value)}>{showTranslationKey ? 'Hide' : 'Show'}</button></div></label><label className="block"><span className="text-sm text-slate-500">OpenRouter model ID</span><input className={field} value={s.openrouterTranslateModel || DEFAULT_OPENROUTER_TRANSLATION_MODEL} onChange={e => { set({ openrouterTranslateModel: e.target.value }); setTranslationKeyMessage('') }} placeholder="provider/model-id" /></label><div className="flex flex-wrap items-center gap-3"><button type="button" disabled={testingTranslationKey || !s.openrouterTranslateKey?.trim() || !(s.openrouterTranslateModel || DEFAULT_OPENROUTER_TRANSLATION_MODEL).trim()} className="rounded-full bg-indigo-600 px-4 py-2 text-white disabled:opacity-50" onClick={testTranslationKey}>{testingTranslationKey ? 'Testing…' : 'Test OpenRouter'}</button><p className="text-sm text-slate-500">Default: {DEFAULT_OPENROUTER_TRANSLATION_MODEL}. Free-model availability and limits can change. Choose other IDs from <a className="text-indigo-600 underline" href="https://openrouter.ai/models" target="_blank" rel="noreferrer">OpenRouter models</a>.</p></div>{translationKeyMessage && <p role={translationKeyError ? 'alert' : 'status'} className={`text-sm ${translationKeyError ? 'text-red-700' : 'text-slate-600'}`}>{translationKeyMessage}</p>}</>}<label className="block"><span className="text-sm text-slate-500">Reading background</span><select className={field} value={s.theme} onChange={e => set({ theme: e.target.value })}><option value="white">White</option><option value="cream">Warm cream</option><option value="dark">Dark</option></select></label><button className="rounded-full bg-slate-800 px-5 py-2 text-white" onClick={() => { clearCache(); setOk('Translation cache cleared.') }}>Clear translation cache</button></section>
     <section className="space-y-3 rounded-2xl bg-white p-4 shadow-sm">
       <h2 className="font-semibold">Export and import</h2>
-      <p className="text-sm text-slate-500">Choose what to export. Imported items already on this device are skipped. PDFs are not included; add the books on the other device first so saved items can be linked by book title. When Settings is selected, the backup includes your AI API key, so keep the file private.</p>
+      <p className="text-sm text-slate-500">Choose what to export. Imported items already on this device are skipped. PDFs are not included; add the books on the other device first so saved items can be linked by book title. When Settings is selected, the backup may include your AI API keys, so keep the file private.</p>
       <div className="flex flex-wrap gap-x-4 gap-y-2 text-sm">
         {Object.entries(exportSelection).map(([name, selected]) => <label key={name} className="flex items-center gap-2 capitalize">
           <input type="checkbox" checked={selected} onChange={event => setExportSelection(current => ({ ...current, [name]: event.target.checked }))} />

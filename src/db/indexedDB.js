@@ -1,8 +1,8 @@
-// Tiny IndexedDB wrapper. Stores: books (metadata), files (PDF blobs), vocab, bookmarks
-const STORES = ['books', 'files', 'vocab', 'bookmarks', 'quotes', 'annotations']
+// Tiny IndexedDB wrapper. Stores: books (metadata), files (PDF blobs), vocab, bookmarks, opinions
+const STORES = ['books', 'files', 'vocab', 'bookmarks', 'quotes', 'annotations', 'opinions']
 let dbp
 const open = () => dbp ||= new Promise((res, rej) => {
-  const r = indexedDB.open('khmer-reader', 3)
+  const r = indexedDB.open('khmer-reader', 4)
   r.onupgradeneeded = () => STORES.forEach(s => { if (!r.result.objectStoreNames.contains(s)) r.result.createObjectStore(s, { keyPath: 'id' }) })
   r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error)
 })

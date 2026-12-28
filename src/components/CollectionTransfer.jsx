@@ -3,7 +3,7 @@ import { Download, Upload } from 'lucide-react'
 import { dbAll, dbPut } from '../db/indexedDB'
 import { exportCollection, exportCollectionCsv, prepareCollectionImport } from '../services/collectionTransferService'
 
-const STORE_BY_CATEGORY = { notes: 'annotations', quotes: 'quotes', bookmarks: 'bookmarks' }
+const STORE_BY_CATEGORY = { notes: 'annotations', quotes: 'quotes', bookmarks: 'bookmarks', opinions: 'opinions' }
 
 export default function CollectionTransfer({ category, items, book, csvItems, onImported }) {
   const fileInput = useRef(null)

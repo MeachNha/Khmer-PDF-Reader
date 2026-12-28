@@ -11,6 +11,7 @@ function getRecordKey(category, record) {
     return JSON.stringify([record.kind, book, record.page ?? '', text, normalize(record.level), note])
   }
   if (category === 'quotes') return JSON.stringify([book, text])
+  if (category === 'opinions') return JSON.stringify([book, normalize(record.title), text])
   return JSON.stringify([book, record.page ?? '', normalize(record.note)])
 }
 
@@ -18,7 +19,9 @@ function isValidRecordList(category, records) {
   return Array.isArray(records) && records.every(record =>
     record && typeof record === 'object' && !Array.isArray(record) &&
     typeof record.id === 'string' &&
-    (category !== 'notes' || record.kind === 'auto-note' || record.kind === 'note' || (record.kind === 'highlight' && record.note))
+    (category === 'opinions'
+      ? typeof record.text === 'string' && !!record.text.trim() && (record.title === undefined || typeof record.title === 'string')
+      : category !== 'notes' || record.kind === 'auto-note' || record.kind === 'note' || (record.kind === 'highlight' && record.note))
   )
 }
 
@@ -55,6 +58,10 @@ export function exportCollectionCsv(category, records, book) {
     bookmarks: {
       headers: ['Book', 'Page', 'Note', 'Date'],
       row: item => [item.book, item.page, item.note, item.date]
+    },
+    opinions: {
+      headers: ['Title', 'Opinion', 'Book', 'Created', 'Updated'],
+      row: item => [item.title, item.text, item.book, item.createdAt, item.updatedAt]
     }
   }[category]
   const escape = value => `"${String(Array.isArray(value) ? value.join(', ') : value ?? '').replace(/"/g, '""')}"`

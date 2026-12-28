@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import * as pdfjs from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import { ArrowLeft, ZoomIn, ZoomOut, Bookmark, Palette, Rows3, Square, ChevronLeft, ChevronRight, StickyNote, Trash2 } from 'lucide-react'
+import { ArrowLeft, ZoomIn, ZoomOut, Bookmark, Palette, Rows3, Square, ChevronLeft, ChevronRight, StickyNote, Trash2, Search, X } from 'lucide-react'
 import PDFPage from '../components/PDFPage'
 import TranslationPopup from '../components/TranslationPopup'
 import { dbGet, dbPut, dbDel, dbAll, uid } from '../db/indexedDB'
@@ -9,6 +9,10 @@ import { getSettings, saveSettings } from '../services/translationService'
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 
 const BG = { white: 'bg-slate-200', cream: 'bg-amber-100', dark: 'bg-neutral-900' }
+const NOTE_FILTERS = [
+  ['all', 'All notes'], ['A1', 'A1 · Beginner'], ['B1', 'B1 · Intermediate'],
+  ['C1', 'C1 · Advanced'], ['personal', 'Personal']
+]
 
 function formatWordNote(word) {
   return [
@@ -71,13 +75,21 @@ function findSavedNote(annotations, selection, bookId) {
 export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) {
   const [book, setBook] = useState(), [pdf, setPdf] = useState(), [dim, setDim] = useState()
   const [page, setPage] = useState(1), [zoom, setZoom] = useState(1), [single, setSingle] = useState(false)
+  const [pageInput, setPageInput] = useState('1')
+  const pageInputRef = useRef()
   const [popupOpen, setPopupOpen] = useState(false)
   const [theme, setTheme] = useState(getSettings().theme), [sel, setSel] = useState(), [width, setWidth] = useState(360)
   const selectionRef = useRef(sel)
   selectionRef.current = sel
-  const [scanned, setScanned] = useState(false), [msg, setMsg] = useState(''), [err, setErr] = useState(''), [annotations, setAnnotations] = useState([]), [showNotes, setShowNotes] = useState(false)
+  const [scanned, setScanned] = useState(false), [msg, setMsg] = useState(''), [err, setErr] = useState(''), [annotations, setAnnotations] = useState([]), [showNotes, setShowNotes] = useState(false), [notesSearch, setNotesSearch] = useState(''), [notesFilter, setNotesFilter] = useState('all')
   const scroller = useRef(), timer = useRef(), pinch = useRef(), pinchFrame = useRef(), pendingPinch = useRef(), zoomAnchor = useRef(), zoomRef = useRef(zoom), popupInteraction = useRef(0)
+  const readingPosition = useRef({ page: 1, offset: 0 }), positionSaveTimer = useRef(), mounted = useRef(true)
   zoomRef.current = zoom
+
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   useEffect(() => {
     (async () => {
@@ -88,12 +100,18 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
         let chars = 0
         for (let i = 1; i <= Math.min(3, doc.numPages); i++)
           chars += (await (await doc.getPage(i)).getTextContent()).items.length
+        const startPage = Math.max(1, Math.min(doc.numPages, initialPage || meta.page || 1))
+        const savedOffset = Number(meta.pageOffset)
+        readingPosition.current = {
+          page: startPage,
+          offset: initialPage ? 0 : Number.isFinite(savedOffset) ? Math.max(0, Math.min(1, savedOffset)) : 0
+        }
         setScanned(chars === 0)
-        setBook(meta); setPdf(doc); setDim({ w: vp.width, h: vp.height }); setPage(initialPage || meta.page || 1)
+        setBook(meta); setPdf(doc); setDim({ w: vp.width, h: vp.height }); setPage(startPage)
         setAnnotations((await dbAll('annotations')).filter(a => a.bookId === bookId).sort((a, b) => b.date - a.date))
       } catch { setErr('Could not open this PDF.') }
     })()
-  }, [bookId])
+  }, [bookId, initialPage])
 
   useEffect(() => {
     const f = () => setWidth(scroller.current?.clientWidth || 360)
@@ -101,6 +119,39 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
   }, [pdf])
 
   const scale = dim ? ((width - 16) / dim.w) * zoom : 1
+
+  const saveReadingPosition = useCallback(async position => {
+    if (!book) return
+    try {
+      await dbPut('books', {
+        ...book, page: position.page, pageOffset: position.offset,
+        total: pdf?.numPages, lastRead: Date.now()
+      })
+    } catch (error) {
+      if (mounted.current) {
+        setMsg(`Could not save reading position: ${error.message}`)
+        setTimeout(() => setMsg(''), 2500)
+      }
+    }
+  }, [book, pdf])
+
+  const schedulePositionSave = useCallback(position => {
+    readingPosition.current = position
+    clearTimeout(positionSaveTimer.current)
+    positionSaveTimer.current = setTimeout(() => saveReadingPosition(position), 500)
+  }, [saveReadingPosition])
+
+  useEffect(() => {
+    if (!book) return
+    return () => {
+      clearTimeout(positionSaveTimer.current)
+      saveReadingPosition(readingPosition.current)
+    }
+  }, [book, saveReadingPosition])
+
+  useEffect(() => {
+    if (document.activeElement !== pageInputRef.current) setPageInput(String(page))
+  }, [page])
 
   const anchorAt = (x, y) => {
     const container = scroller.current
@@ -182,21 +233,84 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
     setZoom(z => Math.max(.5, Math.min(3, z + amount)))
   }
 
-  // Jump to saved page once, in continuous mode
-  const jumped = useRef(false)
+  // Restore the last reading point once the PDF page elements are mounted.
+  const restoredPosition = useRef(false)
   useEffect(() => {
-    if (!pdf || !dim || single || jumped.current) return
-    jumped.current = true
-    setTimeout(() => scroller.current.querySelector(`[data-page="${page}"]`)?.scrollIntoView(), 100)
-  }, [pdf, dim])
+    if (!pdf || !dim || restoredPosition.current) return
+    const timeout = setTimeout(() => {
+      const container = scroller.current
+      const target = container?.querySelector(`[data-page="${readingPosition.current.page}"]`)
+      if (!container || !target) {
+        restoredPosition.current = true
+        return
+      }
+      const containerRect = container.getBoundingClientRect()
+      const pageRect = target.getBoundingClientRect()
+      const offset = readingPosition.current.offset
+      if (offset === 0) {
+        container.scrollTop += pageRect.top - containerRect.top
+      } else {
+        const targetY = pageRect.top + pageRect.height * offset
+        container.scrollTop += targetY - (containerRect.top + container.clientHeight / 2)
+      }
+      restoredPosition.current = true
+      container.dispatchEvent(new Event('scroll'))
+    }, 120)
+    return () => clearTimeout(timeout)
+  }, [pdf, dim, single, scale])
 
   const goTo = (n) => {
-    n = Math.max(1, Math.min(pdf.numPages, n)); setPage(n)
+    n = Math.max(1, Math.min(pdf.numPages, n)); readingPosition.current = { page: n, offset: 0 }; setPage(n)
     if (!single) scroller.current.querySelector(`[data-page="${n}"]`)?.scrollIntoView({ behavior: 'smooth' })
   }
 
-  // Save reading position (history)
-  useEffect(() => { if (book) dbPut('books', { ...book, page, total: pdf?.numPages, lastRead: Date.now() }) }, [page])
+  useEffect(() => {
+    const container = scroller.current
+    if (!container || !pdf) return
+    let frame = 0
+    const updateCurrentPage = () => {
+      frame = 0
+      if (!restoredPosition.current) return
+      const bounds = container.getBoundingClientRect()
+      const centerY = bounds.top + container.clientHeight / 2
+      const nodes = container.querySelectorAll('[data-page]')
+      let closestPage = 0, closestNode = null, closestDistance = Infinity
+      for (const node of nodes) {
+        const rect = node.getBoundingClientRect()
+        const distance = centerY < rect.top ? rect.top - centerY : centerY > rect.bottom ? centerY - rect.bottom : 0
+        if (distance < closestDistance) {
+          closestDistance = distance
+          closestPage = Number(node.dataset.page)
+          closestNode = node
+          if (distance === 0) break
+        }
+      }
+      if (closestPage && closestNode) {
+        const rect = closestNode.getBoundingClientRect()
+        const offset = rect.height <= container.clientHeight ? 0.5 : Math.max(0, Math.min(1, (centerY - rect.top) / rect.height))
+        schedulePositionSave({ page: closestPage, offset })
+        setPage(current => current === closestPage ? current : closestPage)
+      }
+    }
+    const scheduleUpdate = () => {
+      if (!frame) frame = requestAnimationFrame(updateCurrentPage)
+    }
+    container.addEventListener('scroll', scheduleUpdate, { passive: true })
+    window.addEventListener('resize', scheduleUpdate)
+    scheduleUpdate()
+    return () => {
+      container.removeEventListener('scroll', scheduleUpdate)
+      window.removeEventListener('resize', scheduleUpdate)
+      if (frame) cancelAnimationFrame(frame)
+    }
+  }, [pdf, single, scale, schedulePositionSave])
+
+  useEffect(() => {
+    if (!book) return
+    const position = { ...readingPosition.current, page }
+    readingPosition.current = position
+    saveReadingPosition(position)
+  }, [book, page, saveReadingPosition])
 
   // Selection detection (mouse + touch both fire selectionchange)
   const check = useCallback(() => {
@@ -312,19 +426,31 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
   const cycle = () => {
     const n = { white: 'cream', cream: 'dark', dark: 'white' }[theme]; setTheme(n); saveSettings({ ...getSettings(), theme: n })
   }
-  const ib = 'p-2 rounded-full active:bg-black/10'
+  const ib = 'shrink-0 rounded-full p-1.5 sm:p-2 active:bg-black/10'
   const dark = theme === 'dark'
   const savedNote = sel && findSavedNote(annotations, sel, bookId)
+  const noteQuery = notesSearch.trim().toLowerCase()
+  const filteredAnnotations = annotations.filter(annotation => {
+    const matchesLevel = notesFilter === 'all' || (notesFilter === 'personal' ? annotation.kind !== 'auto-note' : annotation.level === notesFilter)
+    const searchable = [annotation.text, annotation.note, annotation.meaning, annotation.ipa, annotation.partOfSpeech, annotation.example, ...(annotation.synonyms || []), ...(annotation.antonyms || [])].filter(Boolean).join(' ').toLowerCase()
+    return matchesLevel && searchable.includes(noteQuery)
+  })
 
   if (err) return <div className="p-6">{err} <button className="underline" onClick={onBack}>Back</button></div>
   return (
     <div className={`fixed inset-0 flex flex-col ${BG[theme]} ${dark ? 'text-white pdf-dark' : 'text-slate-800'}`}>
-      <div className={`flex items-center gap-1 px-2 py-1 shadow ${dark ? 'bg-neutral-800' : 'bg-white/90'}`}>
+      <div className={`flex items-center gap-0.5 px-1 py-1 shadow sm:gap-1 sm:px-2 ${dark ? 'bg-neutral-800' : 'bg-white/90'}`}>
         <button className={ib} onClick={onBack}><ArrowLeft size={20} /></button>
         <div className="mx-1 min-w-0 flex-1 truncate text-sm font-medium">{book?.name}</div>
-        <input type="number" value={page} onChange={e => goTo(+e.target.value)}
-          className="w-12 rounded border bg-transparent px-1 text-center text-sm" />
-        <span className="text-xs">/ {pdf?.numPages}</span>
+        <label className={`flex min-h-9 shrink-0 items-center gap-0 rounded-lg border px-1 shadow-sm transition focus-within:ring-2 focus-within:ring-indigo-400/40 sm:min-h-10 sm:gap-1 sm:rounded-xl sm:px-2 ${dark ? 'border-white/10 bg-white/5' : 'border-slate-200 bg-gradient-to-b from-white to-slate-50'}`}>
+          <input ref={pageInputRef} type="number" min="1" max={pdf?.numPages} aria-label="Go to page"
+            value={pageInput} onChange={e => setPageInput(e.target.value)}
+            onBlur={() => { const target = Number(pageInput); if (Number.isInteger(target) && target >= 1 && target <= pdf?.numPages) goTo(target); else setPageInput(String(page)) }}
+            onKeyDown={e => { if (e.key === 'Enter') { e.currentTarget.blur() } }}
+            inputMode="numeric" style={{ width: `max(2.25rem, ${String(pdf?.numPages ?? 1).length + 0.6}ch)` }}
+            className={`appearance-none bg-transparent px-0 text-center text-base font-bold tabular-nums outline-none ${dark ? 'text-white' : 'text-slate-800'}`} />
+          <span className={`whitespace-nowrap text-[9px] font-medium sm:text-xs ${dark ? 'text-slate-400' : 'text-slate-400'}`}>/ {pdf?.numPages}</span>
+        </label>
         <button className={ib} aria-label="Zoom out" onClick={() => zoomBy(-.2)}><ZoomOut size={18} /></button>
         <button className={ib} aria-label="Zoom in" onClick={() => zoomBy(.2)}><ZoomIn size={18} /></button>
         <button className={ib} onClick={() => setSingle(s => !s)}>{single ? <Square size={18} /> : <Rows3 size={18} />}</button>
@@ -338,18 +464,23 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
         {pdf && (single
           ? <PDFPage key={page + '-' + scale} pdf={pdf} n={page} scale={scale} dim={dim} annotations={annotations.filter(a => a.page === page)} onDeleteAnnotation={deleteAnnotation} />
           : Array.from({ length: pdf.numPages }, (_, i) =>
-              <PDFPage key={i} pdf={pdf} n={i + 1} scale={scale} dim={dim} onVisible={setPage} annotations={annotations.filter(a => a.page === i + 1)} onDeleteAnnotation={deleteAnnotation} />))}
+              <PDFPage key={i} pdf={pdf} n={i + 1} scale={scale} dim={dim} annotations={annotations.filter(a => a.page === i + 1)} onDeleteAnnotation={deleteAnnotation} />))}
       </div>
-      {zoom > 1 && pdf && <div className="pointer-events-none fixed inset-x-0 top-1/2 z-30 flex -translate-y-1/2 justify-between px-2">
-        <button aria-label="Scroll PDF left" title="Scroll left" className="pointer-events-auto rounded-full bg-slate-900/65 p-2 text-white shadow-lg active:bg-indigo-700" onClick={() => scroller.current?.scrollBy({ left: -Math.round(scroller.current.clientWidth * .7), behavior: 'smooth' })}><ChevronLeft size={22} /></button>
-        <button aria-label="Scroll PDF right" title="Scroll right" className="pointer-events-auto rounded-full bg-slate-900/65 p-2 text-white shadow-lg active:bg-indigo-700" onClick={() => scroller.current?.scrollBy({ left: Math.round(scroller.current.clientWidth * .7), behavior: 'smooth' })}><ChevronRight size={22} /></button>
-      </div>}
-      {single && pdf && <div className="flex justify-center gap-6 bg-white/90 p-1 text-slate-800">
+      {single && pdf && zoom <= 1 && <div className="flex justify-center gap-6 bg-white/90 p-1 text-slate-800">
         <button className={ib} onClick={() => goTo(page - 1)}><ChevronLeft /></button>
         <button className={ib} onClick={() => goTo(page + 1)}><ChevronRight /></button></div>}
       {pdf && <div className="h-1 bg-black/10"><div className="h-full bg-indigo-500" style={{ width: `${(page / pdf.numPages) * 100}%` }} /></div>}
       {msg && <div className="fixed bottom-8 left-1/2 -translate-x-1/2 rounded-full bg-slate-900 px-4 py-2 text-sm text-white">{msg}</div>}
-      {showNotes && <div className="fixed right-3 top-14 z-40 max-h-[70vh] w-[min(92vw,24rem)] overflow-y-auto rounded-2xl bg-white p-4 text-slate-800 shadow-xl"><div className="mb-3 flex items-center justify-between font-semibold">Notes & highlights <button onClick={() => setShowNotes(false)} className="px-2 text-xl">×</button></div>{!annotations.length && <p className="text-sm text-slate-500">Select text, then save a note or highlight.</p>}{annotations.map(a => <div key={a.id} className="mb-2 rounded-xl bg-slate-50 p-3"><div className="text-xs text-slate-400">{a.kind === 'auto-note' ? 'Word meaning' : a.kind === 'highlight' ? `${a.color} highlight` : 'Note'} · page {a.page}</div><div className="text-sm font-medium">{a.text}</div>{a.note && <div className="mt-1 whitespace-pre-wrap text-sm text-slate-600">{a.note}</div>}<button className="mt-1 text-xs text-red-600" onClick={() => deleteAnnotation(a)}><Trash2 size={13} className="mr-1 inline" />Delete</button></div>)}</div>}
+      {showNotes && <div className="fixed right-3 top-14 z-40 flex max-h-[min(75vh,calc(100dvh-4.5rem))] w-[min(92vw,24rem)] flex-col overflow-hidden rounded-2xl bg-white text-slate-800 shadow-xl">
+        <div className="flex shrink-0 items-center justify-between border-b border-slate-100 px-4 py-3 font-semibold">Notes & highlights<button type="button" aria-label="Close notes and highlights" onClick={() => setShowNotes(false)} className="rounded-full p-2 text-slate-500 hover:bg-slate-100"><X size={18} /></button></div>
+        <div className="min-h-0 flex-1 overflow-y-auto p-4" style={{ WebkitOverflowScrolling: 'touch' }}>
+          <label className="mb-3 flex items-center gap-2 rounded-full bg-slate-50 px-3 py-2"><Search size={16} className="shrink-0 text-slate-400" /><input type="search" aria-label="Search notes and words" value={notesSearch} onChange={event => setNotesSearch(event.target.value)} placeholder="Search notes or words" className="min-w-0 flex-1 bg-transparent text-sm outline-none" /></label>
+          <div className="mb-3 flex flex-wrap gap-2">{NOTE_FILTERS.map(([id, label]) => <button key={id} type="button" aria-pressed={notesFilter === id} onClick={() => setNotesFilter(id)} className={`rounded-full px-3 py-1.5 text-xs ${notesFilter === id ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'}`}>{label}</button>)}</div>
+          {!annotations.length && <p className="text-sm text-slate-500">Select text, then save a note or highlight.</p>}
+          {annotations.length > 0 && !filteredAnnotations.length && <p className="text-sm text-slate-500">No notes match this search or filter.</p>}
+          {filteredAnnotations.map(a => <div key={a.id} className="mb-2 rounded-xl bg-slate-50 p-3"><div className="text-xs text-slate-400">{a.kind === 'auto-note' ? 'Word meaning' : a.kind === 'highlight' ? `${a.color} highlight` : 'Note'} · page {a.page}</div><div className="text-sm font-medium">{a.text}</div>{a.note && <div className="mt-1 whitespace-pre-wrap text-sm text-slate-600">{a.note}</div>}<button className="mt-1 text-xs text-red-600" onClick={() => deleteAnnotation(a)}><Trash2 size={13} className="mr-1 inline" />Delete</button></div>)}
+        </div>
+      </div>}
       {sel && <TranslationPopup sel={sel} savedNote={savedNote} compact={!popupOpen} onExpand={() => setPopupOpen(true)} onInteract={() => { popupInteraction.current = Date.now() + 1200 }} onSave={saveWord} onQuote={saveQuote} onHighlight={(color, note) => saveAnnotation('highlight', note, color)} onNote={note => saveAnnotation('note', note)} onAutoNote={saveAutoNotes} onSaveWordNote={saveWordAutoNote} onSettings={onSettings} onClose={() => { selectionRef.current = null; setSel(null); setPopupOpen(false); getSelection()?.removeAllRanges() }} />}
     </div>
   )
