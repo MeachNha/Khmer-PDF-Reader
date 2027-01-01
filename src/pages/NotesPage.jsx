@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react'
-import { Search, Trash2 } from 'lucide-react'
-import { dbAll, dbDel } from '../db/indexedDB'
+import { Check, Pencil, Search, Trash2, Volume2, X } from 'lucide-react'
+import { dbAll, dbDel, dbPut } from '../db/indexedDB'
 import CollectionTransfer from '../components/CollectionTransfer'
+import { canSpeak, speak } from '../services/speechService'
+import { formatWordNote } from '../services/annotationService'
 
 const FILTERS = [
   ['all', 'All notes'], ['A1', 'A1 · Beginner'], ['B1', 'B1 · Intermediate'],
@@ -9,7 +11,8 @@ const FILTERS = [
 ]
 
 export default function NotesPage() {
-  const [items, setItems] = useState([]), [filter, setFilter] = useState('all'), [search, setSearch] = useState(''), [book, setBook] = useState(''), [error, setError] = useState(''), [deleting, setDeleting] = useState(false)
+  const [items, setItems] = useState([]), [filter, setFilter] = useState('all'), [search, setSearch] = useState(''), [book, setBook] = useState(''), [error, setError] = useState(''), [status, setStatus] = useState(''), [deleting, setDeleting] = useState(false)
+  const [editingId, setEditingId] = useState(null), [editedNote, setEditedNote] = useState(''), [editedWordDetails, setEditedWordDetails] = useState(null)
   const load = async () => {
     try {
       const records = await dbAll('annotations')
@@ -35,6 +38,49 @@ export default function NotesPage() {
       setError('')
     } catch (e) {
       setError(`Could not delete note: ${e.message}`)
+    }
+  }
+  const startEditing = item => {
+    setStatus('')
+    setEditingId(item.id)
+    if (item.kind === 'auto-note') {
+      setEditedWordDetails({
+        word: item.text || '', level: item.level || 'A1', ipa: item.ipa || '',
+        partOfSpeech: item.partOfSpeech || '', meaning: item.meaning || '',
+        khmerTranslation: item.khmerTranslation || '', example: item.example || '',
+        synonyms: (Array.isArray(item.synonyms) ? item.synonyms : []).join(', '),
+        antonyms: (Array.isArray(item.antonyms) ? item.antonyms : []).join(', ')
+      })
+    } else {
+      setEditedNote(item.note || '')
+      setEditedWordDetails(null)
+    }
+  }
+  const cancelEditing = () => {
+    setEditingId(null)
+    setEditedNote('')
+    setEditedWordDetails(null)
+  }
+  const saveEdit = async item => {
+    const updated = item.kind === 'auto-note'
+      ? {
+        ...item, ...editedWordDetails, text: editedWordDetails.word,
+        synonyms: editedWordDetails.synonyms.split(',').map(value => value.trim()).filter(Boolean),
+        antonyms: editedWordDetails.antonyms.split(',').map(value => value.trim()).filter(Boolean)
+      }
+      : { ...item, note: editedNote }
+    if (item.kind === 'auto-note') updated.note = formatWordNote(updated)
+    try {
+      await dbPut('annotations', updated)
+      setItems(current => current.flatMap(note => note.id === item.id
+        ? updated.kind === 'highlight' && !updated.note ? [] : [updated]
+        : [note]))
+      cancelEditing()
+      setError('')
+      setStatus('Note updated.')
+    } catch (e) {
+      setStatus('')
+      setError(`Could not update note: ${e.message}`)
     }
   }
   const removeAll = async () => {
@@ -75,6 +121,7 @@ export default function NotesPage() {
         className={`rounded-full px-3 py-2 text-sm ${filter === id ? 'bg-indigo-600 text-white' : 'bg-white text-slate-600 shadow-sm'}`}>{label}</button>)}
     </div>
     {error && <p role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-sm text-red-700">{error}</p>}
+    {status && <p role="status" className="mb-3 text-sm text-green-700">{status}</p>}
     {!shown.length && <p className="mt-16 text-center text-slate-400">No notes in this group yet. Save a Word auto note or a personal note while reading.</p>}
     <div className="space-y-3">
       {shown.map(item => {
@@ -88,13 +135,46 @@ export default function NotesPage() {
         ].filter(([, value]) => value)
         return <article key={item.id} className="rounded-2xl bg-white p-4 shadow-sm">
           <div className="mb-2 flex flex-wrap items-start justify-between gap-2">
-            <h2 className="font-semibold">{item.text}</h2>
+            <div className="flex min-w-0 items-start gap-1">
+              <h2 className="min-w-0 break-words font-semibold">{item.text}</h2>
+              {canSpeak() && <button type="button" aria-label={`Listen to ${item.text}`} title="Listen to word"
+                className="shrink-0 rounded-lg p-1 text-indigo-700 transition hover:bg-indigo-50 active:scale-95"
+                onClick={() => speak(item.text)}><Volume2 size={18} /></button>}
+            </div>
             {item.level && <span className="rounded-full bg-indigo-100 px-2 py-0.5 text-xs font-semibold text-indigo-700">{item.level}</span>}
           </div>
-          {wordNote
-            ? <dl className="space-y-1 text-sm">{fields.map(([label, value]) => <div key={label} className="break-words"><dt className="inline font-medium text-slate-600">{label}: </dt><dd className="inline whitespace-pre-wrap">{value}</dd></div>)}</dl>
-            : item.note && <p className="whitespace-pre-wrap break-words text-sm text-slate-700">{item.note}</p>}
-          <div className="mt-3 flex items-center text-xs text-slate-400">{item.book || 'Unknown book'} · page {item.page} · {item.date ? new Date(item.date).toLocaleDateString() : ''}<button aria-label={`Delete note for ${item.text}`} className="ml-auto rounded p-2 text-red-500 hover:bg-red-50" onClick={() => remove(item)}><Trash2 size={16} /></button></div>
+          {editingId === item.id
+            ? <div className="space-y-2">
+              {wordNote
+                ? <div className="space-y-2">
+                  <label className="block text-xs font-medium text-slate-600">CEFR level
+                    <select aria-label="Edit CEFR level" value={editedWordDetails.level} onChange={event => setEditedWordDetails(current => ({ ...current, level: event.target.value }))} className="mt-1 w-full rounded-lg border border-slate-200 bg-white p-2 text-sm">
+                      {['A1', 'B1', 'C1'].map(level => <option key={level} value={level}>{level}</option>)}
+                    </select>
+                  </label>
+                  {[
+                    ['word', 'Word'], ['ipa', 'IPA'], ['partOfSpeech', 'Part of speech'], ['meaning', 'Meaning'],
+                    ['khmerTranslation', 'Khmer translation'], ['example', 'Example'],
+                    ['synonyms', 'Synonyms (comma-separated)'], ['antonyms', 'Antonyms (comma-separated)']
+                  ].map(([field, label]) => <label key={field} className="block text-xs font-medium text-slate-600">{label}
+                    <textarea aria-label={`Edit ${label}`} value={editedWordDetails[field]} onChange={event => setEditedWordDetails(current => ({ ...current, [field]: event.target.value }))} rows={field === 'meaning' || field === 'khmerTranslation' || field === 'example' ? 2 : 1} className="mt-1 w-full resize-y rounded-lg border border-slate-200 bg-white p-2 text-sm font-normal text-slate-700 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" />
+                  </label>)}
+                </div>
+                : <label className="block text-xs font-medium text-slate-600">Note
+                  <textarea aria-label={`Edit note for ${item.text}`} value={editedNote} onChange={event => setEditedNote(event.target.value)} rows={3} className="mt-1 w-full resize-y rounded-lg border border-slate-200 bg-white p-2 text-sm font-normal text-slate-700 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" />
+                </label>}
+              <div className="flex gap-2">
+                <button type="button" className="flex items-center gap-1 rounded-lg bg-indigo-600 px-3 py-2 text-xs font-medium text-white" onClick={() => void saveEdit(item)}><Check size={14} />Save</button>
+                <button type="button" className="flex items-center gap-1 rounded-lg bg-slate-100 px-3 py-2 text-xs font-medium text-slate-600" onClick={cancelEditing}><X size={14} />Cancel</button>
+              </div>
+            </div>
+            : wordNote
+              ? <dl className="space-y-1 text-sm">{fields.map(([label, value]) => <div key={label} className="break-words"><dt className="inline font-medium text-slate-600">{label}: </dt><dd className="inline whitespace-pre-wrap">{value}</dd></div>)}</dl>
+              : item.note && <p className="whitespace-pre-wrap break-words text-sm text-slate-700">{item.note}</p>}
+          <div className="mt-3 flex items-center text-xs text-slate-400">{item.book || 'Unknown book'} · page {item.page} · {item.date ? new Date(item.date).toLocaleDateString() : ''}
+            {editingId !== item.id && <button type="button" aria-label={`Edit ${wordNote ? 'word details' : 'note'} for ${item.text}`} className="ml-auto rounded p-2 text-indigo-700 hover:bg-indigo-50" onClick={() => startEditing(item)}><Pencil size={16} /></button>}
+            <button type="button" aria-label={`Delete note for ${item.text}`} className="rounded p-2 text-red-500 hover:bg-red-50" onClick={() => remove(item)}><Trash2 size={16} /></button>
+          </div>
         </article>
       })}
     </div>

@@ -1,11 +1,13 @@
 import { useEffect, useRef, useState, useCallback } from 'react'
 import * as pdfjs from 'pdfjs-dist'
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url'
-import { ArrowLeft, ZoomIn, ZoomOut, Bookmark, Palette, Rows3, Square, ChevronLeft, ChevronRight, StickyNote, Trash2, Search, X } from 'lucide-react'
+import { ArrowLeft, ZoomIn, ZoomOut, Bookmark, Palette, Rows3, Square, ChevronLeft, ChevronRight, StickyNote, Trash2, Search, X, Volume2, Pencil, Check } from 'lucide-react'
 import PDFPage from '../components/PDFPage'
 import TranslationPopup from '../components/TranslationPopup'
 import { dbGet, dbPut, dbDel, dbAll, uid } from '../db/indexedDB'
 import { getSettings, saveSettings } from '../services/translationService'
+import { canSpeak, speak } from '../services/speechService'
+import { formatWordNote } from '../services/annotationService'
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl
 
 const BG = { white: 'bg-slate-200', cream: 'bg-amber-100', dark: 'bg-neutral-900' }
@@ -13,15 +15,6 @@ const NOTE_FILTERS = [
   ['all', 'All notes'], ['A1', 'A1 · Beginner'], ['B1', 'B1 · Intermediate'],
   ['C1', 'C1 · Advanced'], ['personal', 'Personal']
 ]
-
-function formatWordNote(word) {
-  return [
-    `${word.level} · ${word.ipa.replace(/^\/|\/$/g, '')} · ${word.partOfSpeech}`,
-    `Meaning: ${word.meaning}`, word.khmerTranslation && `Khmer: ${word.khmerTranslation}`,
-    `Ex: ${word.example}`,
-    `Synonyms: ${word.synonyms.join(', ') || 'None'}`, `Antonyms: ${word.antonyms.join(', ') || 'None'}`
-  ].filter(Boolean).join('\n')
-}
 
 function wordRectsInSelection(selection, word, pageNode) {
   const escaped = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -82,6 +75,8 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
   const selectionRef = useRef(sel)
   selectionRef.current = sel
   const [scanned, setScanned] = useState(false), [msg, setMsg] = useState(''), [err, setErr] = useState(''), [annotations, setAnnotations] = useState([]), [showNotes, setShowNotes] = useState(false), [notesSearch, setNotesSearch] = useState(''), [notesFilter, setNotesFilter] = useState('all')
+  const [editingAnnotationId, setEditingAnnotationId] = useState(null), [editedAnnotationNote, setEditedAnnotationNote] = useState('')
+  const [editedWordDetails, setEditedWordDetails] = useState(null)
   const scroller = useRef(), timer = useRef(), pinch = useRef(), pinchFrame = useRef(), pendingPinch = useRef(), zoomAnchor = useRef(), zoomRef = useRef(zoom), popupInteraction = useRef(0)
   const readingPosition = useRef({ page: 1, offset: 0 }), positionSaveTimer = useRef(), mounted = useRef(true)
   zoomRef.current = zoom
@@ -418,6 +413,26 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
       return false
     }
   }
+  const saveAnnotationNote = async item => {
+    const updated = item.kind === 'auto-note'
+      ? {
+        ...item, ...editedWordDetails, text: editedWordDetails.word,
+        synonyms: editedWordDetails.synonyms.split(',').map(value => value.trim()).filter(Boolean),
+        antonyms: editedWordDetails.antonyms.split(',').map(value => value.trim()).filter(Boolean)
+      }
+      : { ...item, note: editedAnnotationNote }
+    if (item.kind === 'auto-note') updated.note = formatWordNote(updated)
+    try {
+      await dbPut('annotations', updated)
+      setAnnotations(items => items.map(annotation => annotation.id === item.id ? updated : annotation))
+      setEditingAnnotationId(null)
+      setEditedAnnotationNote('')
+      setEditedWordDetails(null)
+      setMsg('Note updated'); setTimeout(() => setMsg(''), 1400)
+    } catch (e) {
+      setMsg(`Could not update note: ${e.message}`); setTimeout(() => setMsg(''), 2200)
+    }
+  }
   const addBookmark = async () => {
     const note = prompt('Add a note (optional)') ?? ''
     await dbPut('bookmarks', { id: uid(), bookId, book: book.name, page, note, date: Date.now() })
@@ -478,7 +493,55 @@ export default function ReaderPage({ bookId, initialPage, onBack, onSettings }) 
           <div className="mb-3 flex flex-wrap gap-2">{NOTE_FILTERS.map(([id, label]) => <button key={id} type="button" aria-pressed={notesFilter === id} onClick={() => setNotesFilter(id)} className={`rounded-full px-3 py-1.5 text-xs ${notesFilter === id ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600'}`}>{label}</button>)}</div>
           {!annotations.length && <p className="text-sm text-slate-500">Select text, then save a note or highlight.</p>}
           {annotations.length > 0 && !filteredAnnotations.length && <p className="text-sm text-slate-500">No notes match this search or filter.</p>}
-          {filteredAnnotations.map(a => <div key={a.id} className="mb-2 rounded-xl bg-slate-50 p-3"><div className="text-xs text-slate-400">{a.kind === 'auto-note' ? 'Word meaning' : a.kind === 'highlight' ? `${a.color} highlight` : 'Note'} · page {a.page}</div><div className="text-sm font-medium">{a.text}</div>{a.note && <div className="mt-1 whitespace-pre-wrap text-sm text-slate-600">{a.note}</div>}<button className="mt-1 text-xs text-red-600" onClick={() => deleteAnnotation(a)}><Trash2 size={13} className="mr-1 inline" />Delete</button></div>)}
+          {filteredAnnotations.map(a => <div key={a.id} className="mb-2 rounded-xl bg-slate-50 p-3">
+            <div className="text-xs text-slate-400">{a.kind === 'auto-note' ? 'Word meaning' : a.kind === 'highlight' ? `${a.color} highlight` : 'Note'} · page {a.page}</div>
+            <div className="flex items-start gap-1">
+              <div className="min-w-0 flex-1 break-words text-sm font-medium">{a.text}</div>
+              {canSpeak() && <button type="button" aria-label={`Listen to ${a.text}`} title="Listen to note text" className="shrink-0 rounded-lg p-1 text-indigo-700 transition hover:bg-indigo-100 active:scale-95" onClick={() => speak(a.text)}><Volume2 size={17} /></button>}
+            </div>
+            {editingAnnotationId === a.id
+              ? <div className="mt-2 space-y-2">
+                {a.kind === 'auto-note'
+                  ? <div className="space-y-2">
+                    <label className="block text-xs font-medium text-slate-600">CEFR level
+                      <select aria-label="Edit CEFR level" value={editedWordDetails.level} onChange={event => setEditedWordDetails(current => ({ ...current, level: event.target.value }))} className="mt-1 w-full rounded-lg border border-slate-200 bg-white p-2 text-sm">
+                        {['A1', 'B1', 'C1'].map(level => <option key={level} value={level}>{level}</option>)}
+                      </select>
+                    </label>
+                    {[
+                      ['word', 'Word'], ['ipa', 'IPA'], ['partOfSpeech', 'Part of speech'], ['meaning', 'Meaning'],
+                      ['khmerTranslation', 'Khmer translation'], ['example', 'Example'],
+                      ['synonyms', 'Synonyms (comma-separated)'], ['antonyms', 'Antonyms (comma-separated)']
+                    ].map(([field, label]) => <label key={field} className="block text-xs font-medium text-slate-600">{label}
+                      <textarea aria-label={`Edit ${label}`} value={editedWordDetails[field]} onChange={event => setEditedWordDetails(current => ({ ...current, [field]: event.target.value }))} rows={field === 'meaning' || field === 'khmerTranslation' || field === 'example' ? 2 : 1} className="mt-1 w-full resize-y rounded-lg border border-slate-200 bg-white p-2 text-sm font-normal text-slate-700 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" />
+                    </label>)}
+                  </div>
+                  : <textarea aria-label={`Edit note for ${a.text}`} value={editedAnnotationNote} onChange={event => setEditedAnnotationNote(event.target.value)} rows={3} className="w-full resize-y rounded-lg border border-slate-200 bg-white p-2 text-sm text-slate-700 outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100" />}
+                <div className="flex gap-2">
+                  <button type="button" className="flex items-center gap-1 rounded-lg bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white" onClick={() => void saveAnnotationNote(a)}><Check size={14} />Save</button>
+                  <button type="button" className="flex items-center gap-1 rounded-lg bg-white px-2.5 py-1.5 text-xs font-medium text-slate-600" onClick={() => { setEditingAnnotationId(null); setEditedAnnotationNote(''); setEditedWordDetails(null) }}><X size={14} />Cancel</button>
+                </div>
+              </div>
+              : <>
+                {a.note && <div className="mt-1 whitespace-pre-wrap text-sm text-slate-600">{a.note}</div>}
+                <div className="mt-1 flex gap-3">
+                  <button type="button" className="text-xs text-indigo-700" onClick={() => {
+                    setEditingAnnotationId(a.id)
+                    if (a.kind === 'auto-note') {
+                      setEditedWordDetails({
+                        word: a.text || '', level: a.level || 'A1', ipa: a.ipa || '', partOfSpeech: a.partOfSpeech || '',
+                        meaning: a.meaning || '', khmerTranslation: a.khmerTranslation || '', example: a.example || '',
+                        synonyms: (Array.isArray(a.synonyms) ? a.synonyms : []).join(', '),
+                        antonyms: (Array.isArray(a.antonyms) ? a.antonyms : []).join(', ')
+                      })
+                    } else {
+                      setEditedAnnotationNote(a.note || '')
+                    }
+                  }}><Pencil size={13} className="mr-1 inline" />Edit {a.kind === 'auto-note' ? 'word details' : 'note'}</button>
+                  <button type="button" className="text-xs text-red-600" onClick={() => deleteAnnotation(a)}><Trash2 size={13} className="mr-1 inline" />Delete</button>
+                </div>
+              </>}
+          </div>)}
         </div>
       </div>}
       {sel && <TranslationPopup sel={sel} savedNote={savedNote} compact={!popupOpen} onExpand={() => setPopupOpen(true)} onInteract={() => { popupInteraction.current = Date.now() + 1200 }} onSave={saveWord} onQuote={saveQuote} onHighlight={(color, note) => saveAnnotation('highlight', note, color)} onNote={note => saveAnnotation('note', note)} onAutoNote={saveAutoNotes} onSaveWordNote={saveWordAutoNote} onSettings={onSettings} onClose={() => { selectionRef.current = null; setSel(null); setPopupOpen(false); getSelection()?.removeAllRanges() }} />}
